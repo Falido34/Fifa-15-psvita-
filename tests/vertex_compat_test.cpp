@@ -1,0 +1,4 @@
+#include "vertex_compat.h"
+#include <cassert>
+#include <cstdio>
+int main(){unsigned n=0;for(unsigned i=0;i<256;i++){uint8_t a[]={0,uint8_t(i)};assert(vt::widen_vertex_integer(a,10,1)==i);assert(vt::widen_vertex_integer(a,11,1)==uint32_t(int32_t(int8_t(i))));n+=2;}for(unsigned i=0;i<65536;i++){uint8_t a[]={0,0,uint8_t(i),uint8_t(i>>8)};assert(vt::widen_vertex_integer(a,12,1)==i);assert(vt::widen_vertex_integer(a,13,1)==uint32_t(int32_t(int16_t(i))));n+=2;}assert(vt::repack_source_size(0x20|10,16,4)==4);assert(vt::repack_source_size(0x20|13,16,4)==8);assert(vt::repack_source_size(0x10|0,16,4)==4);assert(vt::repack_source_size(1,8,4)==6);printf("%u integer conversion cases passed; source sizes passed\n",n);}

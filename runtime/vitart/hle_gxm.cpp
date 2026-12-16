@@ -1,0 +1,4538 @@
+#include "index_range.h"
+#include "joint_scan.h"
+#include "spv_vertex_input.h"
+#include "vertex_compat.h"
+// HLE do sceGxm para o vitart: camada de ESTADO. Objetos (contexto, shader patcher, programas,
+// render targets, sync objects) existem como blocos na memória do guest (para o jogo guardar
+// ponteiros válidos) com o estado no host. Ainda não desenha: grava o que cada cena pede e
+// conclui as notificações na hora, para o jogo seguir o laço. O renderizador Vulkan entra aqui.
+#include "vitart.h"
+#include "menu_opcoes.h"
+#include "trophy_banner.h"
+#include "gxm_tex.h"
+#include "gxm_texto.h"
+#include "gxm_vk.h"
+#include "gxm_window.h"
+#include "pbr.h"
+#include "video_hd.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO_WARNINGS
+#include "stb_image.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <cerrno>
+#include <iterator>
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <deque>
+#include <map>
+#include <set>
+#include <cctype>
+#include <memory>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#ifdef __ANDROID__
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
+namespace vt {
+std::string mods_dir_for(const std::string &psarc_name); // hle_io.cpp: pasta dos mods
+
+constexpr uint32_t SCE_OK = 0;
+constexpr uint32_t GXM_ERROR_INVALID_POINTER = 0x805B0009u;
+constexpr uint32_t GXM_ERROR_INVALID_VALUE = 0x805B0004u;
+
+// ------------------------------------------------------------------ objetos
+struct VertexProgram {
+    uint32_t program = 0; // SceGxmProgram* no guest
+    std::vector<uint8_t> attributes, streams;
+    uint32_t attr_count = 0, stream_count = 0;
+};
+struct FragmentProgram {
+    uint32_t program = 0, vertex_program = 0, output_format = 0, msaa = 0;
+    std::vector<uint8_t> blend;
+};
+struct DrawCall {
+    uint32_t prim, index_type, index_data, index_count, vprog, fprog;
+};
+struct Scene {
+    uint32_t render_target = 0, color_surface = 0, depth_surface = 0;
+    std::vector<DrawCall> draws;
+};
+struct Context {
+    uint32_t vertex_ring = 0, vertex_ring_size = 0, vertex_ring_pos = 0;
+    uint32_t fragment_ring = 0, fragment_ring_size = 0, fragment_ring_pos = 0;
+    uint32_t vprog = 0, fprog = 0;
+    uint32_t streams[16] = {};
+    uint32_t textures[16] = {};
+    uint32_t vuniform = 0, funiform = 0; // buffers uniformes padrão
+    uint32_t vuniforms[14] = {}, funiforms[14] = {}; // slots explícitos do GXM
+    uint32_t viewport_r[6] = {}, viewport_s[6] = {}; // argumentos crus (ABI de float ainda a confirmar)
+    bool viewport_enable = true;
+    gxmclip::Region region_clip{};
+    uint32_t back_polygon_mode = 0;
+    uint32_t depth_func = 0x00c00000u, depth_write = 0, cull = 0, two_sided = 0;
+    uint32_t back_depth_func = 0x00c00000u, back_depth_write = 0; // valem com two_sided ligado
+    int32_t depth_bias_factor=0, depth_bias_units=0, back_depth_bias_factor=0, back_depth_bias_units=0;
+    gvk::Stencil stencil_front, stencil_back; // estado de stencil por face (frente/verso)
+    bool in_scene = false;
+    bool pular = false; // cena de um quadro pulado (limite de 30 por pulo): os desenhos dela não vão à GPU
+    Scene scene;
+};
+
+static std::mutex g_gxm_mutex;
+static std::unordered_map<uint32_t, std::shared_ptr<Context>> g_contexts;
+static std::unordered_map<uint32_t, std::shared_ptr<VertexProgram>> g_vprogs;
+static std::unordered_map<uint32_t, std::shared_ptr<FragmentProgram>> g_fprogs;
+static std::unordered_map<uint32_t, uint32_t> g_program_ids; // id -> SceGxmProgram*
+static std::unordered_map<std::string, uint32_t> g_vprog_cache, g_fprog_cache;
+static std::unordered_map<uint32_t, uint32_t> g_id_of_program;
+static std::unordered_map<uint32_t, std::string> g_registered_shader_names; // protected by g_gxm_mutex
+
+static uint32_t new_object(uint32_t size, const char *what) {
+    const uint32_t a = galloc(Pool::kernel, size, 16, what);
+    if (!a)
+        fatal("sem memória para objeto GXM %s", what);
+    std::memset(ptr<uint8_t>(a), 0, size);
+    return a;
+}
+
+static std::shared_ptr<Context> context_of(uint32_t h) {
+    const std::lock_guard<std::mutex> lock(g_gxm_mutex);
+    auto it = g_contexts.find(h);
+    return it == g_contexts.end() ? nullptr : it->second;
+}
+
+// ------------------------------------------------------- estatística de quadros
+static std::atomic<uint64_t> g_scenes{ 0 }, g_draws{ 0 }, g_frames{ 0 };
+static auto g_last_report = std::chrono::steady_clock::now();
+static uint64_t g_last_frames = 0;
+
+static void report_frame() {
+    const uint64_t f = ++g_frames;
+    const auto now = std::chrono::steady_clock::now();
+    const double dt = std::chrono::duration<double>(now - g_last_report).count();
+    if (dt >= 5.0) {
+        logf("vitart: gxm: %llu quadros (%.1f/s), %llu cenas, %llu desenhos no total", (unsigned long long)f,
+            (f - g_last_frames) / dt, (unsigned long long)g_scenes.load(), (unsigned long long)g_draws.load());
+        g_last_report = now;
+        g_last_frames = f;
+    }
+}
+
+// ============================================================ captura (diagnóstico)
+// VITART_DUMP_FRAME=N e VITART_DUMP_DIR=dir: no N-ésimo quadro enviado, grava os descritores de
+// textura usados nos desenhos (textures.txt) e a memória do jogo, para decodificar fora.
+static uint32_t g_dump_frame = 0;
+static std::string g_dump_dir;
+static std::atomic<uint32_t> g_submitted{ 0 };
+static thread_local bool g_dq_pular = false; // a thread de exibição entrega agora um quadro pulado (limite de 30 por pulo)
+// Limite de 30 FPS por pulo (limite_30_por_pulo, hle_sys.cpp): a lógica do jogo e as listas de desenho continuam a 60
+// por segundo (velocidade certa), mas nos quadros ímpares as cenas não vão à GPU e o quadro não é apresentado: 30 na
+// tela, metade do trabalho da GPU e do vk_draw. Só pula a cena de um alvo que o jogo abriu nos 3 quadros anteriores
+// (alvo novo, como uma textura feita uma vez no carregamento, é desenhado) e que foi desenhado de verdade nos 4
+// anteriores (um alvo que só aparece em quadros ímpares ainda é atualizado de vez em quando).
+bool limite_30_por_pulo(); // hle_sys.cpp
+static std::mutex g_pulo_m;
+static std::unordered_map<uint32_t, uint32_t> g_alvo_visto, g_alvo_feito; // alvo -> último quadro aberto / desenhado
+static std::atomic<uint32_t> g_cenas_puladas{0}, g_cenas_feitas{0};
+static bool quadro_pulado(uint32_t f) { return (f & 1) && limite_30_por_pulo(); }
+static bool pulo_decide(uint32_t alvo) {
+    if (!alvo) return false;
+    const uint32_t f = g_submitted.load() + 1; // o quadro que o jogo está montando
+    const bool pq = quadro_pulado(f);
+    const std::lock_guard<std::mutex> l(g_pulo_m);
+    bool pular = false;
+    if (pq) {
+        auto v = g_alvo_visto.find(alvo), d = g_alvo_feito.find(alvo);
+        pular = v != g_alvo_visto.end() && f - v->second <= 3 && d != g_alvo_feito.end() && f - d->second <= 4;
+    }
+    g_alvo_visto[alvo] = f;
+    if (!pular) g_alvo_feito[alvo] = f;
+    if (g_alvo_visto.size() > 4096) g_alvo_visto.clear(), g_alvo_feito.clear(); // alvos de vida curta não acumulam
+    (pular ? g_cenas_puladas : g_cenas_feitas)++;
+    return pular;
+}
+
+static std::map<std::string, uint32_t> g_dump_textures; // descritor de 16 bytes -> desenhos
+static std::mutex g_dump_mutex;
+static FILE *g_draws_json = nullptr, *g_draws_bin = nullptr;
+
+static void dump_init() {
+    if (const char *f = std::getenv("VITART_DUMP_FRAME")) g_dump_frame = (uint32_t)std::atoi(f);
+    if (const char *d = std::getenv("VITART_DUMP_DIR")) g_dump_dir = d;
+    if (g_dump_frame && g_dump_dir.empty()) g_dump_dir = "dump";
+}
+static bool dumping() { return g_dump_frame && g_submitted.load() + 1 == g_dump_frame; }
+static void dump_texture(uint32_t t) {
+    if (!t || !dumping()) return;
+    const std::lock_guard<std::mutex> lock(g_dump_mutex);
+    g_dump_textures[std::string(ptr<char>(t), 16)]++;
+}
+static void dump_write(uint32_t fb) {
+    std::filesystem::create_directories(g_dump_dir);
+    {
+        std::ofstream f(g_dump_dir + "/textures.txt");
+        const std::lock_guard<std::mutex> lock(g_dump_mutex);
+        for (auto &[d, n] : g_dump_textures) {
+            const uint32_t *w = reinterpret_cast<const uint32_t *>(d.data());
+            char line[96];
+            std::snprintf(line, sizeof line, "%08x %08x %08x %08x %u\n", w[0], w[1], w[2], w[3], n);
+            f << line;
+        }
+    }
+    dump_regions(g_dump_dir, 0x81000000u, 0xB0000000u);
+    {
+        const std::lock_guard<std::mutex> lock(g_dump_mutex);
+        if (g_draws_json) { fclose(g_draws_json); fclose(g_draws_bin); g_draws_json = g_draws_bin = nullptr; }
+    }
+    logf("vitart: captura do quadro %u em %s: %zu texturas, framebuffer 0x%08x", g_dump_frame, g_dump_dir.c_str(),
+        g_dump_textures.size(), fb);
+}
+
+// Captura completa dos desenhos do quadro (draws.jsonl + draws.bin) para rasterizar fora.
+static uint64_t g_draws_bin_pos = 0;
+static uint32_t blob(const void *p, uint32_t n) {
+    const uint32_t off = (uint32_t)g_draws_bin_pos;
+    fwrite(p, 1, n, g_draws_bin);
+    g_draws_bin_pos += n;
+    return off;
+}
+static void dump_draw(Context &c, uint32_t prim, uint32_t itype, uint32_t idata, uint32_t icount) {
+    std::shared_ptr<VertexProgram> vp;
+    std::shared_ptr<FragmentProgram> fp;
+    {
+        const std::lock_guard<std::mutex> lock(g_gxm_mutex);
+        auto v = g_vprogs.find(c.vprog);
+        auto f = g_fprogs.find(c.fprog);
+        if (v != g_vprogs.end()) vp = v->second;
+        if (f != g_fprogs.end()) fp = f->second;
+    }
+    const std::lock_guard<std::mutex> lock(g_dump_mutex);
+    if (!g_draws_json) {
+        std::filesystem::create_directories(g_dump_dir);
+        g_draws_json = fopen((g_dump_dir + "/draws.jsonl").c_str(), "w");
+        g_draws_bin = fopen((g_dump_dir + "/draws.bin").c_str(), "wb");
+    }
+    if (!vp || !g_draws_json) return;
+    // Vita3K: os 24 bits baixos de indexType carregam base_vertex; os 8 altos
+    // identificam o formato real do índice. Não descartar o base vertex.
+    const uint32_t base_vertex = itype & 0x00FFFFFFu;
+    const uint32_t actual_index_type = itype & 0xFF000000u;
+    const uint32_t isz = (actual_index_type == 0x01000000u) ? 4 : 2;
+    uint32_t maxi = 0;
+    for (uint32_t i = 0; i < icount; i++) {
+        const uint32_t v = isz == 4 ? rd32(idata + 4 * i) : *ptr<uint16_t>(idata + 2 * i);
+        if (v > maxi) maxi = v;
+    }
+    const uint32_t ioff = blob(ptr<void>(idata), icount * isz);
+    fprintf(g_draws_json, "{\"prim\":%u,\"isz\":%u,\"icount\":%u,\"ioff\":%u,\"maxi\":%u,\"vp\":%u,\"fp\":%u",
+        prim >> 26, isz, icount, ioff, maxi, vp->program, fp ? fp->program : 0);
+    fprintf(g_draws_json, ",\"streams\":[");
+    for (uint32_t i = 0; i < vp->stream_count; i++) {
+        const uint16_t stride = *reinterpret_cast<const uint16_t *>(&vp->streams[4 * i]);
+        const uint16_t src = *reinterpret_cast<const uint16_t *>(&vp->streams[4 * i + 2]);
+        const uint32_t n = (std::min)((uint32_t)stride * (maxi + 1), 8u << 20);
+        const uint32_t off = c.streams[i] ? blob(ptr<void>(c.streams[i]), n) : 0;
+        fprintf(g_draws_json, "%s{\"stride\":%u,\"src\":%u,\"off\":%u,\"size\":%u,\"addr\":%u}", i ? "," : "", stride, src, off,
+            c.streams[i] ? n : 0, c.streams[i]);
+    }
+    fprintf(g_draws_json, "],\"attrs\":[");
+    for (uint32_t i = 0; i < vp->attr_count; i++) {
+        const uint8_t *a = &vp->attributes[8 * i];
+        fprintf(g_draws_json, "%s[%u,%u,%u,%u,%u]", i ? "," : "", a[0] | (a[1] << 8), a[2] | (a[3] << 8), a[4], a[5], a[6] | (a[7] << 8));
+    }
+    const uint32_t vsize = rd32(vp->program + 0x64) * 4, fsize = fp ? rd32(fp->program + 0x64) * 4 : 0;
+    const bool hv = c.vuniform && vsize, hf = c.funiform && fsize;
+    const uint32_t vu = hv ? blob(ptr<void>(c.vuniform), vsize) : 0;
+    const uint32_t fu = hf ? blob(ptr<void>(c.funiform), fsize) : 0;
+    fprintf(g_draws_json, "],\"vu\":[%u,%u],\"fu\":[%u,%u],\"tex\":[", vu, hv ? vsize : 0, fu, hf ? fsize : 0);
+    bool first = true;
+    for (int i = 0; i < 16; i++)
+        if (c.textures[i]) {
+            const uint32_t *w = ptr<uint32_t>(c.textures[i]);
+            fprintf(g_draws_json, "%s[%d,%u,%u,%u,%u]", first ? "" : ",", i, w[0], w[1], w[2], w[3]);
+            first = false;
+        }
+    fprintf(g_draws_json, "],\"vpr\":[%u,%u,%u,%u,%u,%u],\"vps\":[%u,%u,%u,%u,%u,%u]", c.viewport_r[0], c.viewport_r[1],
+        c.viewport_r[2], c.viewport_r[3], c.viewport_r[4], c.viewport_r[5], c.viewport_s[0], c.viewport_s[1], c.viewport_s[2],
+        c.viewport_s[3], c.viewport_s[4], c.viewport_s[5]);
+    const uint32_t blend = fp && fp->blend.size() == 4 ? *reinterpret_cast<const uint32_t *>(fp->blend.data()) : 0;
+    const uint32_t cs = c.scene.color_surface;
+    {
+        const uint32_t dsurf = c.scene.depth_surface;
+        const uint32_t fmt = dsurf ? rd32(dsurf) : 0;
+        const bool has = dsurf && (fmt == 0x00022000u || fmt == 0x00066000u || fmt == 0x000EE000u || fmt == 0x01266000u ||
+                                   rd32(dsurf + 12) != 0);
+        const gvk::Stencil &f = c.stencil_front, &bk = c.two_sided ? c.stencil_back : c.stencil_front;
+        fprintf(g_draws_json, ",\"st\":[%d,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]", has ? 1 : 0, f.func, f.fail, f.zfail,
+                f.zpass, f.cmask, f.wmask, f.ref, bk.func, bk.fail, bk.zfail, bk.zpass, bk.cmask, bk.wmask, bk.ref);
+    }
+    fprintf(g_draws_json, ",\"blend\":%u,\"hasblend\":%d,\"outfmt\":%u,\"depth\":[%u,%u],\"cull\":%u,\"cs\":[%u,%u,%u,%u,%u],\"ds\":%u}\n",
+        blend, fp && !fp->blend.empty() ? 1 : 0, fp ? fp->output_format : 0, c.depth_func, c.depth_write, c.cull,
+        cs ? rd32(cs) : 0, cs ? rd32(cs + 8) : 0, cs ? rd32(cs + 12) : 0, cs ? rd32(cs + 16) : 0, cs ? rd32(cs + 20) : 0,
+        c.scene.depth_surface ? rd32(c.scene.depth_surface + 8) : 0);
+}
+
+
+// =============================================================== renderizador (ao vivo)
+// VITART_VULKAN=1 liga. O renderizador é o Vulkan ou o Direct3D 11 (gxm_backend.cpp): VITART_RENDERER ou
+// renderer= no vitart_options.ini ("auto", "vulkan", "d3d11"). Os shaders vêm do cache gerado offline por
+// tools/usse_build_cache.py (VITART_SPV_DIR, padrão "spv"; SPIR-V em .spv, DXBC em .dx11 com --d3d11), pelo
+// FNV-1a de 64 bits do binário do programa; programa sem cache é gravado em <dir>/miss/<hash>.gxp para a
+// próxima geração do cache, e o desenho fica de fora.
+static uint32_t gxp_param(uint32_t prog, uint32_t i);
+
+// Copia o buffer default e os slots explícitos para o mesmo espaço linear lido pelo VLDST.
+// A ordem é a do host GXM: default (14), depois slots 0..13; cada bloco é alinhado a vec4.
+static void pack_gxm_uniforms(uint32_t prog, const uint32_t slots[14], const uint8_t *default_data,
+                              uint32_t default_bytes, std::vector<uint8_t> &packed, uint32_t joint_rows = 0,
+                              uint32_t *joint_offset_out = nullptr) {
+    if (!prog) return;
+    std::array<uint32_t, 15> words{};
+    uint32_t joint_host = 0;
+    uint32_t joint_param_offset = 0;
+    uint32_t joint_copy_bytes=0;
+    static const bool joint256=getenv("VITART_JOINT256")&&*getenv("VITART_JOINT256")=='1';
+    words[0] = rd32(prog + 0x64);
+    const uint32_t count = rd32(prog + 0x24);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t p = gxp_param(prog, i);
+        const uint8_t *pb = ptr<uint8_t>(p);
+        if ((pb[4] & 15) != 1) continue;
+        const uint32_t slot = pb[5] >> 4, comps = pb[5] & 15;
+        if (slot > 14 || !comps) continue;
+        // Metadados GXM; Joint é uma tabela linear de matrizes 3x4 (três vec4 por osso).
+
+        const uint32_t type = pb[4] >> 4;
+        uint32_t unit = 4;
+        switch (type) {
+        case 1: case 5: case 6: unit = 2; break; // F16/U16/S16
+        case 7: case 8: unit = 1; break;        // U8/S8
+        default: break;                         // F32/C10/U32/S32
+        }
+        uint32_t vec = comps * unit;
+        uint32_t arr = std::max(1u, rd32(p + 8));
+        const bool is_joint = std::strcmp(gstr(p + rd32(p)), "Joint") == 0;
+        if (is_joint) {
+            // O tradutor USSE calcula os offsets VLDST usando Joint[180] como
+            // 180 matrizes 3x4: 180 * 3 linhas vec4 = 540 linhas (8640 bytes).
+            // MatrixIndex aponta para a primeira linha e o shader lê três linhas.
+            // O host precisa manter EXATAMENTE esse tamanho-base para que todos
+            // os slots GXM seguintes conservem os mesmos offsets do SPIR-V.
+            // joint_rows só pode ampliar o intervalo, nunca encolher o layout.
+            const uint32_t declared_rows = arr > UINT32_MAX / 3u ? UINT32_MAX : arr * 3u;
+            if(joint256) {
+                joint_copy_bytes=std::max(declared_rows,std::min(joint_rows,756u))*16u;
+                arr=std::max(declared_rows,768u);
+            } else arr = std::max(declared_rows, joint_rows);
+        }
+        if (arr != 1) {
+            const uint32_t align = ((type == 0 || type == 1 || type == 2) && comps != 1) ? 8 : 4;
+            vec = (vec + align - 1) / align * align;
+        }
+        // O parâmetro Joint é copiado como linhas vec4 consecutivas (16 bytes cada).
+        const uint32_t param_words = (arr * vec + 3) / 4;
+        const uint32_t end = rd32(p + 12) + param_words;
+        if (std::strcmp(gstr(p + rd32(p)), "Joint") == 0) {
+            static std::unordered_set<uint32_t> joint_meta_logged;
+            if (joint_meta_logged.size() < 32 && joint_meta_logged.insert(prog).second)
+                logf("vitart: JOINT_META prog=%08x slot=%u comps=%u type=%u arr=%u vec=%u param_off_words=%u param_words=%u", prog, slot, comps, type, arr, vec, rd32(p+12), param_words);
+        }
+        const uint32_t host = slot == 14 ? 0 : slot + 1;
+        if (is_joint) { joint_host = host; joint_param_offset = rd32(p + 12) * 4u; }
+        words[host] = std::max(words[host], end);
+        if (joint_rows) {
+            static std::unordered_set<uint32_t> uniform_params_logged;
+            if (uniform_params_logged.size() < 256 && uniform_params_logged.insert(prog ^ (i * 0x9e3779b9u)).second)
+                logf("vitart: GXM_UNIFORM_PARAM prog=%08x name=%s category=%u type=%u slot=%u host=%u comps=%u arr=%u vec=%u offset_words=%u end_words=%u joint=%u",
+                     prog, gstr(p + rd32(p)), pb[4] & 15, type, slot, host, comps, arr, vec, rd32(p + 12), end, is_joint ? 1u : 0u);
+        }
+    }
+    std::array<uint32_t, 15> offsets{}, sizes{};
+    uint64_t total = 0;
+    for (uint32_t host = 0; host < 15; ++host) {
+        sizes[host] = (words[host] + 3) / 4 * 4;
+        offsets[host] = (uint32_t)total;
+        total += (uint64_t)sizes[host] * 4;
+    }
+    if (joint_offset_out) *joint_offset_out = joint_host ? offsets[joint_host] + joint_param_offset : 0;
+    // Não deslocar manualmente o VLDST: o tradutor calcula cada base no mesmo
+    // layout linear [default, slots 0..13]. A expansão de Joint já aumenta
+    // sizes[host] e desloca naturalmente os buffers seguintes.
+    if (!total || total > (1u << 20)) return;
+    static std::unordered_set<uint32_t> joint_layout_logged;
+    if (joint_rows && joint_layout_logged.size() < 32 && joint_layout_logged.insert(prog).second)
+        logf("vitart: JOINT_LAYOUT prog=%08x host0=%u@%u host1=%u@%u joint=%u@%u host7=%u@%u host8=%u@%u joint_host=%u joint_bytes=%u total=%u", prog, sizes[0]*4, offsets[0], sizes[1]*4, offsets[1], sizes[2]*4, offsets[2], sizes[7]*4, offsets[7], sizes[8]*4, offsets[8], joint_host, joint_host ? sizes[joint_host]*4 : 0, (uint32_t)total);
+    packed.assign((size_t)total, 0);
+    if (default_data && default_bytes && sizes[0]) {
+        const size_t n = std::min<size_t>(default_bytes, (size_t)sizes[0] * 4);
+        std::memcpy(packed.data() + offsets[0], default_data, n);
+    }
+    for (uint32_t slot = 0; slot < 14; ++slot) {
+        const uint32_t host = slot + 1, addr = slots[slot];
+        const size_t n = (size_t)sizes[host] * 4;
+        if (addr && n) {
+            // O GXM entrega alguns uniform buffers em endereços GPU virtuais (eae/eaf).
+            // O emulador mantém os mesmos heaps mapeados em endereços CPU diferentes.
+            // Converter antes de region_of/memcpy: sem isso o slot parece inválido e o
+            // uniform é preenchido com zeros, inclusive a paleta Joint do FIFA.
+            uint32_t source_addr = addr;
+            if (source_addr >= 0xeae00000u && source_addr < 0xeaf00000u)
+                source_addr = 0x9c740000u + (source_addr - 0xeae00000u);
+            else if (source_addr >= 0xeaf00000u && source_addr < 0xeb500000u)
+                source_addr = 0xa0000000u + (source_addr - 0xeaf00000u);
+            uint32_t base = 0, region_size = 0; std::string region_name;
+            if (region_of(source_addr, &base, &region_size, &region_name) && source_addr >= base &&
+                (uint64_t)source_addr < (uint64_t)base + region_size) {
+                const size_t available = (size_t)((uint64_t)base + region_size - source_addr);
+                const size_t copy_n = std::min(std::min(n, available), (joint256 && host==joint_host && joint_copy_bytes) ? size_t(joint_param_offset)+joint_copy_bytes : n);
+                std::memcpy(packed.data() + offsets[host], ptr<uint8_t>(source_addr), copy_n);
+                if (copy_n < n) std::memset(packed.data() + offsets[host] + copy_n, 0, n - copy_n);
+                static std::unordered_set<uint32_t> joint_source_logged;
+                if (slot == 1 && joint_rows && joint_source_logged.size() < 40 && joint_source_logged.insert(prog).second) {
+                    logf("vitart: JOINT_SOURCE prog=%08x guest=%08x cpu=%08x copied=%zu requested=%zu region=%s first=%08x,%08x,%08x,%08x", prog, addr, source_addr, copy_n, n, region_name.c_str(), rd32(source_addr), rd32(source_addr+4), rd32(source_addr+8), rd32(source_addr+12));
+                    const uint32_t scan_rows = (uint32_t)std::min<size_t>(540u, copy_n / 16u);
+                    uint32_t non_identity_rows = 0, bad_rows = 0;
+                    for (uint32_t row = 0; row < scan_rows; ++row) {
+                        const uint32_t w0 = rd32(source_addr + row * 16u + 0u);
+                        const uint32_t w1 = rd32(source_addr + row * 16u + 4u);
+                        const uint32_t w2 = rd32(source_addr + row * 16u + 8u);
+                        const uint32_t w3 = rd32(source_addr + row * 16u + 12u);
+                        const uint32_t expect = row % 3u;
+                        const uint32_t e0 = expect == 0 ? 0x3f800000u : 0u;
+                        const uint32_t e1 = expect == 1 ? 0x3f800000u : 0u;
+                        const uint32_t e2 = expect == 2 ? 0x3f800000u : 0u;
+                        if (w0 != e0 || w1 != e1 || w2 != e2 || w3 != 0u) ++non_identity_rows;
+                        if (((w0 & 0x7f800000u) == 0x7f800000u) || ((w1 & 0x7f800000u) == 0x7f800000u) ||
+                            ((w2 & 0x7f800000u) == 0x7f800000u) || ((w3 & 0x7f800000u) == 0x7f800000u)) ++bad_rows;
+                    }
+                    // Compare MatrixIndex as a direct row index versus a bone index (3 rows per bone).
+                    // Scan the full uploaded palette: the dynamic draw extent is not the allocated palette size.
+                    for (uint32_t candidate : {147u, 441u, 681u}) {
+                        if (candidate + 2u >= scan_rows) continue;
+                        const uint8_t *r0 = ptr<uint8_t>(source_addr + candidate * 16u);
+                        const uint8_t *r1 = ptr<uint8_t>(source_addr + (candidate + 1u) * 16u);
+                        const uint8_t *r2 = ptr<uint8_t>(source_addr + (candidate + 2u) * 16u);
+                        logf("vitart: JOINT_INDEX_PROBE prog=%08x row=%u floats=%.6g,%.6g,%.6g,%.6g | %.6g,%.6g,%.6g,%.6g | %.6g,%.6g,%.6g,%.6g",
+                             prog, candidate,
+                             *reinterpret_cast<const float *>(r0), *reinterpret_cast<const float *>(r0+4), *reinterpret_cast<const float *>(r0+8), *reinterpret_cast<const float *>(r0+12),
+                             *reinterpret_cast<const float *>(r1), *reinterpret_cast<const float *>(r1+4), *reinterpret_cast<const float *>(r1+8), *reinterpret_cast<const float *>(r1+12),
+                             *reinterpret_cast<const float *>(r2), *reinterpret_cast<const float *>(r2+4), *reinterpret_cast<const float *>(r2+8), *reinterpret_cast<const float *>(r2+12));
+                    }
+                    if (scan_rows >= 3u) {
+                        const uint32_t last = scan_rows - 3u;
+                        logf("vitart: JOINT_ROW_SCAN prog=%08x rows=%u non_identity=%u bad=%u last_rows=%u..%u data=%08x,%08x,%08x,%08x | %08x,%08x,%08x,%08x | %08x,%08x,%08x,%08x",
+                             prog, scan_rows, non_identity_rows, bad_rows, last, last + 2u,
+                             rd32(source_addr+last*16u), rd32(source_addr+last*16u+4), rd32(source_addr+last*16u+8), rd32(source_addr+last*16u+12),
+                             rd32(source_addr+(last+1u)*16u), rd32(source_addr+(last+1u)*16u+4), rd32(source_addr+(last+1u)*16u+8), rd32(source_addr+(last+1u)*16u+12),
+                             rd32(source_addr+(last+2u)*16u), rd32(source_addr+(last+2u)*16u+4), rd32(source_addr+(last+2u)*16u+8), rd32(source_addr+(last+2u)*16u+12));
+                    } else {
+                        logf("vitart: JOINT_ROW_SCAN_SHORT prog=%08x rows=%u", prog, scan_rows);
+                    }
+                }
+            }
+        }
+    }
+    // O shader/guest routine já produz a paleta no formato 3x4 (48 bytes por osso).
+    // arc_81146a00 usa vst4.32 em 12 floats e avança r5 em 0x30 bytes.
+    // Portanto o buffer do slot deve ser copiado linearmente; compactar como 4x4/64
+    // bytes pulava 16 bytes a cada osso e destruía todas as matrizes após a primeira.
+    static std::unordered_set<uint32_t> logged;
+    if (logged.size() < 24 && logged.insert(prog).second) {
+        logf("vitart: UB_PACK prog=%08x default=%u slots0=%u slots1=%u slots7=%u total=%u",
+             prog, sizes[0] * 4, sizes[1] * 4, sizes[2] * 4, sizes[8] * 4, (uint32_t)total);
+    }
+}
+static int g_vk = -1; // -1 = ainda não decidido
+static std::string g_spv_dir;
+static std::string g_shader_ext = ".spv"; // ".dx11" no Direct3D 11
+static std::mutex g_proj_lock;
+static float g_last_proj[16];
+static bool g_proj_ok = false;
+static std::atomic<uint32_t> skin_first_frame{UINT32_MAX};
+static std::atomic<uint32_t> g_present_frame{0}; // quadros apresentados
+bool gxm_perf_fast() {
+    static const bool off=getenv("VITART_PERF_LEGACY")!=nullptr;
+    static const bool ab=getenv("VITART_HEADLESS")&&getenv("VITART_PERF_AB");
+    return !off&&(!ab||((g_present_frame.load(std::memory_order_relaxed)/120)&1u));
+}
+
+static std::atomic<uint32_t> g_present_any{0};   // também conta sem renderizador (vigia de travamento)
+uint32_t present_count() { return g_present_any.load(); }
+static float g_last_vp[16];
+static std::vector<std::pair<std::array<float, 16>, int>> g_tf_cur, g_tf_last;
+static uint32_t g_tf_frame = 0;
+// os g_Transforms[0] do último quadro inteiro, com quantos desenhos usaram cada um
+int frame_transforms(float (*out)[16], int *count, int max) {
+    std::lock_guard<std::mutex> lk(g_proj_lock);
+    int n = 0;
+    for (auto &e : g_tf_last) {
+        if (n >= max) break;
+        std::memcpy(out[n], e.first.data(), sizeof(float) * 16);
+        count[n++] = e.second;
+    }
+    return n;
+}
+static uint32_t g_vp_frame = 0;
+// g_ViewProjection do último desenho que a usou e há quantos quadros foi; false se nunca apareceu
+bool last_view_projection(float out[16], uint32_t &age) {
+    std::lock_guard<std::mutex> lk(g_proj_lock);
+    if (!g_vp_frame) return false;
+    std::memcpy(out, g_last_vp, sizeof g_last_vp);
+    age = g_present_frame.load() - g_vp_frame;
+    return true;
+}
+bool last_projection(float out[16]) {
+    std::lock_guard<std::mutex> lk(g_proj_lock);
+    if (g_proj_ok) std::memcpy(out, g_last_proj, sizeof g_last_proj);
+    return g_proj_ok;
+}
+static std::mutex g_vk_mutex;
+static std::unordered_map<uint32_t, std::shared_ptr<std::vector<uint32_t>>> g_spv; // programa -> SPIR-V
+// Texturas decodificadas por descritor. O conteúdo no guest é conferido (hash) uma vez por quadro
+// apresentado: o Bink escreve cada quadro do vídeo no mesmo endereço.
+struct TexEntry {
+    std::shared_ptr<std::vector<uint8_t>> px;
+    uint64_t hash = 0;
+    uint32_t checked = UINT32_MAX;
+    uint32_t rw = 0, rh = 0; // tamanho do PNG do pack de texturas (0 = textura original)
+    uint64_t tp_key = 0;      // PNG do pack sendo decodificado em segundo plano
+    uint64_t mat_key = 0;     // material PBR da textura (pbr.h; 0 = sem material)
+    bool kbm_alt = false;     // há versão de teclado/mouse ou de Xbox (texpack_kbm, texpack_xbox) desta textura
+    int icon_mode = -1;       // modo de ícones com que foi montada (refeita quando o modo muda)
+    bool kbm_used = false;    // o PNG em uso é o de teclado/mouse ou o de Xbox (outra textura na GPU)
+    uint64_t qhash = 0;       // hash rápido (amostras) da última verificação completa
+    bool font = false;        // é o atlas da fonte da interface (ver squeeze_text)
+    bool cube = false;        // px traz as 6 faces de uma textura cúbica
+    uint8_t calma = 0;        // vezes seguidas que a conferência completa achou o mesmo conteúdo
+    uint8_t trocas = 0;       // vezes que o conteúdo mudou no mesmo endereço (o vídeo muda a cada quadro)
+    // cópia dos bytes da textura que muda no lugar (o atlas de letras do texto, que o jogo preenche letra por letra
+    // conforme usa): comparada inteira a cada quadro, a letra nova aparece no mesmo quadro em que é desenhada
+    std::vector<uint8_t> copia;
+};
+// Chave (a do pack, com a paleta) do atlas da fonte da interface: "godofwareurope", 256x256, a única fonte dos
+// dois jogos (o mesmo atlas em todos os WADs, conferido com tools/texpack_match.py).
+constexpr uint64_t kFontKey = 0xdd387c3eceaf6c63ull;
+
+// Pack de texturas (vitart-data/texpack/*/index.tsv, montado por tools/texpack_build.py a partir de um
+// pack do PCSX2): chave = FNV-1a 64 de (largura, altura) + os primeiros min(4096, nível base) bytes da
+// textura do Vita; valor = PNG em HD. Os PNGs decodificados passam de ~1,5 GB -> os parados há mais de
+// 10 s saem da memória (recarregam se voltarem à cena).
+static std::unordered_map<uint64_t, std::string> g_texpack;
+static uint64_t g_texpack_bytes = 0;
+// Opção "HD Textures" do menu de pausa: desligada, as texturas voltam às do Vita (o cache é refeito).
+static std::atomic<bool> g_texpack_on{true}, g_texcache_flush{false};
+void texpack_set_enabled(bool on) {
+    if (g_texpack_on.exchange(on) != on) g_texcache_flush = true;
+}
+// Ícones de teclado e mouse (vitart-data/texpack_kbm/*/index.tsv, mesmo formato e mesma chave): com o
+// teclado/mouse como último controle usado (input_kbm_active, hle_sys.cpp), as texturas com os botões do
+// PlayStation trocam pelos PNGs com as teclas (tools/kbm_glyphs.py). Valem mesmo com "HD Textures" desligado.
+// Com um controle XInput, os de vitart-data/texpack_xbox (botões do Xbox, tools/kbm_atlas.py --xbox); com um da Sony,
+// os de texpack_ps5 (botões do PS5, --ps5).
+// No mapa de jobs/PNGs as chaves levam um sal por variante, para não se confundirem com as do pack normal.
+int input_icon_mode(); // hle_sys.cpp: 0 = PlayStation, 1 = teclado/mouse, 2 = Xbox, 3 = Switch
+static std::unordered_map<uint64_t, std::string> g_texkbm; // chave com sal -> PNG
+constexpr uint64_t kKbmSalt = 0x4B424D5F49434F4Eull;      // "KBM_ICON"
+constexpr uint64_t kXboxSalt = 0x58424F585F49434Full;     // "XBOX_ICO"
+constexpr uint64_t kPs5Salt = 0x5053355F49434F4Eull;      // "PS5_ICON"
+constexpr uint64_t kSwitchSalt = 0x4E53575F49434F4Eull;   // "NSW_ICON" (texpack_switch, tools/kbm_atlas.py --switch)
+static bool g_icon_atlas[4] = {}; // modo de ícones (0 PS5, 1 teclado, 2 Xbox, 3 Switch) com atlas instalado
+// (lido pela thread de kbm_icons.cpp: só consulta; quem carrega os packs é a thread de renderização)
+bool icon_atlas_available(int mode) { return mode >= 0 && mode < 4 && g_icon_atlas[mode]; }
+static void texpack_load();
+// Packs feitos para o Vita3K (<dados>/texpack_vita3k/<jogo>/, qualquer subpasta): o nome do PNG é a chave do Vita3K
+// (texpack_vita3k.cpp). Entram no mesmo mapa com um sal, para não se confundirem com as chaves do vitart.
+namespace v3k { uint64_t hash(const uint32_t d[4]); }
+constexpr uint64_t kV3kSalt = 0x56334B5F54455850ull; // "V3K_TEXP"
+static size_t g_v3k_n = 0;
+// chaves (com o sal) que vieram do pack do Vita3K: ele é feito das próprias texturas do Vita ampliadas, então o PNG
+// entra como está (sem o acerto de alfa do pack do PS2, que estragava o recorte e custava uma varredura do HD inteiro)
+static std::unordered_set<uint64_t> g_v3k_chaves;
+static std::atomic<uint64_t> g_v3k_consultas{0}, g_v3k_acertos{0};
+static const std::string &tp_path(uint64_t key) {
+    auto it = g_texkbm.find(key);
+    return it != g_texkbm.end() ? it->second : g_texpack[key];
+}
+bool texpack_available() {
+    texpack_load();
+    return !g_texpack.empty();
+}
+static void texpack_load() {
+    static bool done = false;
+    if (done) return;
+    // Só os packs do jogo em execução (texpack/gow1 no GoW1...): carregar todos fazia o pack do GoW1 trocar
+    // texturas do GoW2 que têm o mesmo tamanho e o mesmo começo (as faixas estranhas no menu principal do GoW2).
+    if (!game_id()) return; // nada carregado ainda; o jogo, quando abrir, carrega o dele
+    done = true;
+    const std::string want = game_tag();
+    std::error_code ec;
+    const std::filesystem::path root = std::filesystem::path(data_path()) / "texpack";
+    for (auto &dir : std::filesystem::directory_iterator(root, ec)) {
+        if (getenv("VITART_NO_TEXPACK") || dir.path().filename().string() != want) continue;
+        std::ifstream f(dir.path() / "index.tsv");
+        std::string line;
+        size_t n = 0;
+        while (std::getline(f, line)) {
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            g_texpack[std::strtoull(line.substr(0, tab).c_str(), nullptr, 16)] = (dir.path() / line.substr(tab + 1)).string();
+            n++;
+        }
+        if (n) logf("vitart: pack de texturas %s: %zu texturas", dir.path().filename().string().c_str(), n);
+    }
+    // pack do Vita3K: <dados>/texpack_vita3k/<jogo>/**/<16 hex>.png (a pasta do pack copiada como veio)
+    if (!getenv("VITART_NO_TEXPACK")) {
+        const std::filesystem::path vroot = std::filesystem::path(data_path()) / "texpack_vita3k" / want;
+        for (auto it = std::filesystem::recursive_directory_iterator(vroot, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            const auto &f = it->path();
+            if (!it->is_regular_file(ec) || f.extension() != ".png") continue;
+            const std::string nome = f.stem().string();
+            if (nome.size() < 16) continue;
+            char *fim = nullptr;
+            const uint64_t k = std::strtoull(nome.substr(0, 16).c_str(), &fim, 16);
+            if (!fim || *fim) continue;
+            if (g_texpack.emplace(k ^ kV3kSalt, f.string()).second) g_v3k_n++, g_v3k_chaves.insert(k ^ kV3kSalt);
+        }
+        if (g_v3k_n) logf("vitart: pack de texturas do Vita3K (%s): %zu texturas", vroot.string().c_str(), g_v3k_n);
+    }
+    // texturas dos mods do jogo em HD (<mods>/<id>/texpack, tools/mod_texpack.py): a chave é do conteúdo, então só
+    // pegam com o mod ligado; o pack principal tem a vez se a chave for a mesma
+    for (auto &dir : std::filesystem::directory_iterator(std::filesystem::path(mods_dir_for("")), ec)) {
+        if (getenv("VITART_NO_TEXPACK")) break;
+        std::ifstream ini(dir.path() / "mod.ini"), f(dir.path() / "texpack" / "index.tsv");
+        std::string line;
+        bool deste_jogo = false;
+        while (std::getline(ini, line))
+            if (line.rfind("game=", 0) == 0) deste_jogo = line.substr(5, want.size()) == want;
+        if (!deste_jogo || !f) continue;
+        size_t n = 0;
+        while (std::getline(f, line)) {
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos || line[0] == '#') continue;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (g_texpack.emplace(std::strtoull(line.substr(0, tab).c_str(), nullptr, 16), (dir.path() / "texpack" / line.substr(tab + 1)).string()).second) n++;
+        }
+        if (n) logf("vitart: pack de texturas do mod %s: %zu texturas", dir.path().filename().string().c_str(), n);
+    }
+    // VITART_TEXKBM_DIR / VITART_TEXXBOX_DIR (testes): outra pasta de ícones, sem mexer na instalada
+    for (const auto &[env, sub, salt, what, mode] : {std::tuple{"VITART_TEXKBM_DIR", "texpack_kbm", kKbmSalt, "teclado e mouse", 1},
+                                                     std::tuple{"VITART_TEXXBOX_DIR", "texpack_xbox", kXboxSalt, "Xbox", 2},
+                                                     std::tuple{"VITART_TEXPS5_DIR", "texpack_ps5", kPs5Salt, "PS5", 0},
+                                                     std::tuple{"VITART_TEXSWITCH_DIR", "texpack_switch", kSwitchSalt, "Switch", 3}}) {
+        const char *kd = getenv(env);
+        const std::filesystem::path kroot = kd && *kd ? std::filesystem::path(kd) : std::filesystem::path(data_path()) / sub;
+        for (auto &dir : std::filesystem::directory_iterator(kroot, ec)) {
+            if (dir.path().filename().string() != want) continue;
+            std::ifstream f(dir.path() / "index.tsv");
+            std::string line;
+            size_t n = 0;
+            while (std::getline(f, line)) {
+                const size_t tab = line.find('\t');
+                if (tab == std::string::npos || line[0] == '#') continue;
+                g_texkbm[std::strtoull(line.substr(0, tab).c_str(), nullptr, 16) ^ salt] = (dir.path() / line.substr(tab + 1)).string();
+                n++;
+            }
+            if (n) logf("vitart: ícones de %s %s: %zu texturas", what, dir.path().filename().string().c_str(), n), g_icon_atlas[mode] = true;
+        }
+    }
+}
+static uint64_t fnv64(const uint8_t *p, size_t n, uint64_t h = 0xCBF29CE484222325ull) {
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h;
+}
+// Assinatura 16x16 (luminância pré-multiplicada pelo alfa, e o alfa) de uma imagem RGBA.
+static std::vector<float> texsig(const uint8_t *px, uint32_t w, uint32_t h) {
+    std::vector<float> v(512, 0.f), n(256, 0.f);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            const uint8_t *p = px + 4 * ((size_t)y * w + x);
+            const int c = (int)(y * 16 / h) * 16 + (int)(x * 16 / w);
+            const float a = p[3] / 255.f;
+            v[c] += (0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]) * a, v[256 + c] += p[3], n[c] += 1.f;
+        }
+    for (int c = 0; c < 256; c++)
+        if (n[c] > 0) v[c] /= n[c], v[256 + c] /= n[c];
+    return v;
+}
+static float texsig_corr(const std::vector<float> &a, const std::vector<float> &b) {
+    double ma = 0, mb = 0;
+    for (size_t i = 0; i < a.size(); i++) ma += a[i], mb += b[i];
+    ma /= a.size(), mb /= b.size();
+    double sab = 0, saa = 0, sbb = 0;
+    for (size_t i = 0; i < a.size(); i++) sab += (a[i] - ma) * (b[i] - mb), saa += (a[i] - ma) * (a[i] - ma), sbb += (b[i] - mb) * (b[i] - mb);
+    if (saa < 1e-6 && sbb < 1e-6) return 1.f; // as duas lisas
+    return (float)(sab / std::sqrt(saa * sbb + 1e-9));
+}
+static std::unordered_map<uint64_t, bool> g_texpack_rejected; // chave -> PNG não parece a textura do Vita
+
+// PNG do pack para esta textura, se houver e se for a mesma imagem (o Vita redesenhou algumas, como o
+// HUD; o PS2 com o mesmo nome tinha outra arte e o PNG não encaixa). orig: a textura do Vita decodificada.
+// Decodificação dos PNGs em segundo plano (até 3 ao mesmo tempo): no primeiro uso aparece a textura
+// original e o HD entra quando fica pronto, sem engasgar a renderização ao entrar numa área nova.
+struct TexpackJob {
+    std::atomic<bool> done{false};
+    std::shared_ptr<std::vector<uint8_t>> px;
+    uint32_t w = 0, h = 0;
+};
+static std::unordered_map<uint64_t, std::shared_ptr<TexpackJob>> g_tp_jobs;
+static std::mutex g_tp_sem_mutex;
+static std::condition_variable g_tp_sem_cv;
+static int g_tp_running = 0;
+// Versão de teclado/mouse (kKbmSalt) ou de Xbox (kXboxSalt) da textura (chave com sal), se houver; 0 = nenhuma.
+static uint64_t texkbm_key(const gxmtex::Info &info, size_t base_bytes, uint64_t salt) {
+    texpack_load();
+    if (g_texkbm.empty() || !base_bytes) return 0;
+    const uint32_t wh[2] = {info.width, info.height};
+    const uint64_t key = fnv64(ptr<uint8_t>(info.data), std::min<size_t>(4096, base_bytes),
+                               fnv64(reinterpret_cast<const uint8_t *>(wh), 8));
+    if (info.base == 0x95000000u && info.palette) {
+        const uint64_t kp = fnv64(ptr<uint8_t>(info.palette), 1024, key) ^ salt;
+        if (g_texkbm.count(kp)) return g_texpack_rejected.count(kp) ? 0 : kp;
+    }
+    return g_texkbm.count(key ^ salt) && !g_texpack_rejected.count(key ^ salt) ? key ^ salt : 0;
+}
+static uint64_t texpack_key(const gxmtex::Info &info, size_t base_bytes, const uint32_t *desc) {
+    texpack_load();
+    if (g_texpack.empty() || !base_bytes || !g_texpack_on) return 0;
+    if (g_v3k_n && desc) { // pack do Vita3K primeiro: a chave dele é exata (conteúdo inteiro do primeiro nível)
+        const uint64_t kv = v3k::hash(desc) ^ kV3kSalt;
+        const uint64_t c = ++g_v3k_consultas;
+        const bool achou = g_texpack.count(kv) && !g_texpack_rejected.count(kv);
+        if (achou) ++g_v3k_acertos;
+        if (static const bool lg = getenv("VITART_V3K_LOG") != nullptr; lg)
+            logf("vitart: Vita3K: %016llX %ux%u base 0x%08x tipo %u %s", (unsigned long long)(kv ^ kV3kSalt), info.width,
+                 info.height, info.base, info.type, achou ? "-> pack" : "");
+        if ((c & 255) == 0) logf("vitart: pack do Vita3K: %llu de %llu texturas decodificadas têm PNG", (unsigned long long)g_v3k_acertos.load(),
+                                 (unsigned long long)c);
+        if (achou) return kv;
+    }
+    const uint32_t wh[2] = {info.width, info.height};
+    const uint64_t key = fnv64(ptr<uint8_t>(info.data), std::min<size_t>(4096, base_bytes),
+                               fnv64(reinterpret_cast<const uint8_t *>(wh), 8));
+    // Com paleta (P8), a chave inclui a paleta inteira: variantes de cor da mesma imagem são texturas
+    // diferentes (tools/texpack_match.py). Índices antigos, sem a paleta, continuam valendo.
+    if (info.base == 0x95000000u && info.palette) {
+        const uint64_t kp = fnv64(ptr<uint8_t>(info.palette), 1024, key);
+        if (g_texpack.count(kp)) return g_texpack_rejected.count(kp) ? 0 : kp;
+    }
+    return g_texpack.count(key) && !g_texpack_rejected.count(key) ? key : 0;
+}
+// VITART_TEXDUMP=dir (diagnóstico): cada textura (até 2048x2048) decodificada pela primeira vez vai para
+// dir/<chave do pack>_<l>x<a>_<hash do conteúdo>.rgba (RGBA cru), com a chave como em texpack_key (com a paleta, se P8).
+// Serve para montar entradas de pack (tools/texpack_*.py) para texturas que o pack do PS2 não cobre.
+// PNG RGBA sem compressão (blocos "stored" do deflate): basta para o dump e não precisa de biblioteca.
+static void write_png(const std::string &path, const uint8_t *rgba, uint32_t w, uint32_t h) {
+    static uint32_t crc_tab[256];
+    if (!crc_tab[1])
+        for (uint32_t n = 0; n < 256; n++) {
+            uint32_t c = n;
+            for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            crc_tab[n] = c;
+        }
+    std::vector<uint8_t> raw; // cada linha com o filtro 0 na frente
+    raw.reserve((size_t)(w * 4 + 1) * h);
+    for (uint32_t y = 0; y < h; y++) raw.push_back(0), raw.insert(raw.end(), rgba + (size_t)y * w * 4, rgba + (size_t)(y + 1) * w * 4);
+    std::vector<uint8_t> z = {0x78, 0x01};
+    uint32_t a = 1, b = 0;
+    for (size_t o = 0; o < raw.size() || o == 0;) {
+        const size_t n = std::min<size_t>(65535, raw.size() - o);
+        z.push_back(o + n == raw.size() ? 1 : 0);
+        z.push_back(n & 255), z.push_back(n >> 8), z.push_back(~n & 255), z.push_back((~n >> 8) & 255);
+        z.insert(z.end(), raw.begin() + o, raw.begin() + o + n);
+        o += n;
+        if (!n) break;
+    }
+    for (uint8_t c : raw) a = (a + c) % 65521, b = (b + a) % 65521;
+    for (int s = 24; s >= 0; s -= 8) z.push_back(((b << 16 | a) >> s) & 255);
+    FILE *f = std::fopen(path.c_str(), "wb");
+    if (!f) return;
+    auto be = [](uint32_t v) { return std::array<uint8_t, 4>{(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v}; };
+    auto chunk = [&](const char *tipo, const std::vector<uint8_t> &d) {
+        const auto len = be((uint32_t)d.size());
+        std::fwrite(len.data(), 1, 4, f);
+        uint32_t c = 0xFFFFFFFFu;
+        for (int i = 0; i < 4; i++) c = crc_tab[(c ^ (uint8_t)tipo[i]) & 255] ^ (c >> 8);
+        for (uint8_t x : d) c = crc_tab[(c ^ x) & 255] ^ (c >> 8);
+        std::fwrite(tipo, 1, 4, f);
+        if (!d.empty()) std::fwrite(d.data(), 1, d.size(), f);
+        const auto cc = be(~c);
+        std::fwrite(cc.data(), 1, 4, f);
+    };
+    std::fwrite("\x89PNG\r\n\x1a\n", 1, 8, f);
+    std::vector<uint8_t> ihdr;
+    for (uint32_t v : {w, h}) { const auto x = be(v); ihdr.insert(ihdr.end(), x.begin(), x.end()); }
+    ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0}); // 8 bits, RGBA
+    chunk("IHDR", ihdr), chunk("IDAT", z), chunk("IEND", {});
+    std::fclose(f);
+}
+
+// texdump=1 no ini (Settings.exe): as texturas originais do jogo, em PNG, em <dados>/texdump.
+static void texdump(const gxmtex::Info &info, size_t base_bytes, const std::vector<uint8_t> &px) {
+    static const char *env = getenv("VITART_TEXDUMP");
+    static const bool png = !env && ini_flag("texdump", false);
+    static const std::string dir_s = env ? std::string(env) : png ? data_path() + "/texdump" : std::string();
+    const char *dir = dir_s.empty() ? nullptr : dir_s.c_str();
+    if (!dir || !base_bytes || info.width * info.height > 2048 * 2048 || px.size() < 4ull * info.width * info.height) return;
+    const uint32_t wh[2] = {info.width, info.height};
+    uint64_t key = fnv64(ptr<uint8_t>(info.data), std::min<size_t>(4096, base_bytes), fnv64(reinterpret_cast<const uint8_t *>(wh), 8));
+    if (info.base == 0x95000000u && info.palette) key = fnv64(ptr<uint8_t>(info.palette), 1024, key);
+    // atlas com o começo igual (topo transparente) têm a mesma chave: o arquivo leva também o hash do conteúdo
+    const uint64_t full = fnv64(ptr<uint8_t>(info.data), base_bytes, key);
+    static std::set<uint64_t> seen;
+    if (!seen.insert(full).second) return;
+    std::filesystem::create_directories(dir);
+    char name[80];
+    std::snprintf(name, sizeof name, "/%016llx_%ux%u_%08x.%s", (unsigned long long)key, info.width, info.height, (uint32_t)full,
+                  png ? "png" : "rgba");
+    if (png) {
+        write_png(std::string(dir) + name, px.data(), info.width, info.height);
+    } else if (FILE *f = std::fopen((std::string(dir) + name).c_str(), "wb")) {
+        std::fwrite(px.data(), 1, 4ull * info.width * info.height, f);
+        std::fclose(f);
+    }
+}
+// Limites do pack no celular (GameActivity, pela RAM e pela GPU; vitart_env.txt muda): VITART_TEXPACK_MAX = lado
+// máximo em pixels (0 = o do PNG) e VITART_TEXPACK_MB = memória das imagens do pack na CPU. Cada PNG vira RGBA8: um de
+// 4096 são 64 MB, e celular com 4-6 GB ou GPU de pouca banda (Mali) não aguenta o pack inteiro no tamanho do PC.
+static uint32_t texpack_lado_max() {
+    static const uint32_t v = [] { const char *e = getenv("VITART_TEXPACK_MAX"); return e ? (uint32_t)std::atoi(e) : 0u; }();
+    return v;
+}
+static uint64_t texpack_orcamento() {
+    static const uint64_t v = [] {
+        const char *e = getenv("VITART_TEXPACK_MB");
+        const uint64_t mb = e && std::atoi(e) > 0 ? (uint64_t)std::atoi(e) : 1536;
+        return mb << 20;
+    }();
+    return v;
+}
+// metade em cada lado (média de 2x2), até caber em lado; devolve o novo tamanho em w/h
+static void texpack_reduzir(std::vector<uint8_t> &px, uint32_t &w, uint32_t &h, uint32_t lado) {
+    while (lado && (w > lado || h > lado) && w > 1 && h > 1) {
+        const uint32_t nw = w / 2, nh = h / 2;
+        std::vector<uint8_t> o((size_t)nw * nh * 4);
+        for (uint32_t y = 0; y < nh; y++)
+            for (uint32_t x = 0; x < nw; x++)
+                for (int c = 0; c < 4; c++) {
+                    const uint8_t *a = &px[((size_t)(2 * y) * w + 2 * x) * 4 + c], *b = a + (size_t)w * 4;
+                    o[((size_t)y * nw + x) * 4 + c] = (uint8_t)((a[0] + a[4] + b[0] + b[4] + 2) / 4);
+                }
+        px.swap(o), w = nw, h = nh;
+    }
+}
+// Lado máximo do HD desta textura: mais que o tamanho original vezes a escala de renderização (mínimo 2x) não chega à
+// tela e só pesa na decodificação, na memória e no envio à GPU (o pack do Vita3K é 4x: 512 viraria 2048x2048, 16 MB).
+// O teto do aparelho (VITART_TEXPACK_MAX) continua valendo por cima.
+static uint32_t texpack_lado_para(uint32_t ow, uint32_t oh) {
+    const uint32_t fator = std::max<uint32_t>(2, gvk::render_scale());
+    // 4096 no máximo: maior que isso não chega à tela de nenhum aparelho (só ocupa 64 MB ou mais por imagem)
+    uint32_t lado = std::min<uint32_t>(std::max(ow, oh) * fator, 4096);
+    if (const uint32_t m = texpack_lado_max(); m && m < lado) lado = m;
+    return lado;
+}
+#ifdef __ANDROID__
+constexpr int kTpParalelos = 2; // celular: menos núcleos grandes livres para o jogo
+#else
+constexpr int kTpParalelos = 3;
+#endif
+static void texpack_start(uint64_t key, uint32_t ow, uint32_t oh) {
+    if (g_tp_jobs.count(key)) return;
+    auto job = std::make_shared<TexpackJob>();
+    g_tp_jobs[key] = job;
+    const std::string path = tp_path(key);
+    const uint32_t lado = g_texkbm.count(key) ? texpack_lado_max() : texpack_lado_para(ow, oh);
+    std::thread([job, path, lado] {
+#ifdef __ANDROID__
+        setpriority(PRIO_PROCESS, (id_t)gettid(), 10); // abaixo das threads do jogo: o PNG espera, o quadro não
+#endif
+        {
+            std::unique_lock<std::mutex> l(g_tp_sem_mutex);
+            g_tp_sem_cv.wait(l, [] { return g_tp_running < kTpParalelos; });
+            g_tp_running++;
+        }
+        int x = 0, y = 0, c = 0;
+        stbi_uc *img = stbi_load(path.c_str(), &x, &y, &c, 4);
+        if (!img) { // no celular o atlas de ícones do PS5 falhava pelo caminho: tenta de novo lendo o arquivo inteiro
+            const int e = errno;
+            const char *motivo = stbi_failure_reason();
+            std::ifstream f(path, std::ios::binary);
+            std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            if (!buf.empty()) img = stbi_load_from_memory(buf.data(), (int)buf.size(), &x, &y, &c, 4);
+            logf("vitart: pack de texturas: %s falhou no stbi_load (%s, errno %d); da memória (%zu bytes): %s", path.c_str(),
+                 motivo ? motivo : "?", e, buf.size(), img ? "ok" : (stbi_failure_reason() ? stbi_failure_reason() : "?"));
+        }
+        if (img) {
+            job->px = std::make_shared<std::vector<uint8_t>>(img, img + (size_t)x * y * 4);
+            job->w = (uint32_t)x, job->h = (uint32_t)y;
+            stbi_image_free(img);
+            texpack_reduzir(*job->px, job->w, job->h, lado);
+        } else {
+            logf("vitart: pack de texturas: não abriu %s", path.c_str());
+        }
+        {
+            std::lock_guard<std::mutex> l(g_tp_sem_mutex);
+            g_tp_running--;
+        }
+        g_tp_sem_cv.notify_one();
+        job->done = true;
+    }).detach();
+}
+// PNG pronto para a chave: valida pelo conteúdo contra a textura original e devolve o HD (ou nulo).
+static std::shared_ptr<std::vector<uint8_t>> texpack_take(uint64_t key, const gxmtex::Info &info,
+                                                          const std::vector<uint8_t> &orig, uint32_t &w, uint32_t &h,
+                                                          bool &finished) {
+    finished = false;
+    auto it = g_tp_jobs.find(key);
+    if (it == g_tp_jobs.end()) return finished = true, nullptr;
+    if (!it->second->done) return nullptr;
+    auto job = it->second;
+    g_tp_jobs.erase(it);
+    finished = true;
+    if (!job->px || orig.empty()) return nullptr;
+    if (g_v3k_chaves.count(key)) {
+        w = job->w, h = job->h;
+        g_texpack_bytes += job->px->size();
+        static int lv = 0;
+        if (lv++ < 5) logf("vitart: textura trocada pelo pack do Vita3K (%ux%u -> %ux%u)", info.width, info.height, w, h);
+        return job->px;
+    }
+    const std::vector<float> so = texsig(orig.data(), info.width, info.height), sp = texsig(job->px->data(), job->w, job->h);
+    static int rejected = 0, logged = 0;
+    // O pack é feito por fãs: o PNG pode ser bem diferente da textura original e entra assim mesmo (o
+    // usuário quer a troca). Só um PNG vazio (todo transparente) no lugar de uma textura visível fica de
+    // fora: apagaria o objeto.
+    double ao = 0, ap = 0;
+    for (int c = 0; c < 256; c++) ao += so[256 + c], ap += sp[256 + c];
+    if (ap < 0.01 * ao) {
+        g_texpack_rejected[key] = true;
+        if (rejected++ < 8) logf("vitart: pack de texturas: %s recusado (PNG vazio)", tp_path(key).c_str());
+        return nullptr;
+    }
+    if (g_texkbm.count(key)) { // ícones de teclado e mouse: feitos sobre a textura do Vita, alfa já certo
+        w = job->w, h = job->h;
+        return job->px;
+    }
+    // Alfa na escala do Vita. O pack vem do PS2: lá 128 é opaco, e várias texturas usam o alfa para outra
+    // coisa (valor uniforme, p. ex. 93, ou máscara de brilho), enquanto o shader do Vita lê o alfa como o
+    // Vita o gravou. O PNG cru deixava inimigos meio transparentes e recortes onde o Vita não tem nenhum.
+    //  - Vita com alfa uniforme: o PNG fica com esse mesmo alfa, constante;
+    //  - desenho do alfa diferente (correlação < 0,55 nas 16x16 células, ou PNG sem recorte onde o Vita
+    //    tem): o alfa vem da textura do Vita, ampliada (o recorte fica igual ao do jogo);
+    //  - mesmo desenho: o alfa do PNG é escalado para a média do Vita (cortes e bordas em HD ficam).
+    double mo = 0, mp = 0;
+    for (int c = 0; c < 256; c++) mo += so[256 + c], mp += sp[256 + c];
+    mo /= 256, mp /= 256;
+    double vo = 0, vp = 0, cov = 0;
+    for (int c = 0; c < 256; c++) {
+        const double a = so[256 + c] - mo, b = sp[256 + c] - mp;
+        vo += a * a, vp += b * b, cov += a * b;
+    }
+    const double sdo = std::sqrt(vo / 256), sdp = std::sqrt(vp / 256);
+    const double corr = sdo > 1e-6 && sdp > 1e-6 ? cov / std::sqrt(vo * vp) : 0.0;
+    uint8_t *px = job->px->data();
+    const size_t npx = (size_t)job->w * job->h;
+    static int fixed = 0;
+    if (sdo < 6.0) {
+        // O PNG tem recorte próprio onde o Vita é opaco (efeitos somados à tela, como o brilho das bolas de fogo
+        // da Caixa de Pandora, fireefx): a cor da parte transparente do PNG é lixo (pontos brancos) e, com o alfa
+        // constante, acendia o quadrado inteiro de cada partícula. A cor é multiplicada pelo alfa do PNG
+        // (normalizado pelo máximo dele) antes: fora do recorte fica preto, que somado não aparece.
+        // Só nos efeitos de fundo preto (borda escura na textura do Vita): nas superfícies o alfa do pack pode ser
+        // máscara de brilho do PS2, e multiplicar escureceria a textura.
+        double borda = 0;
+        uint32_t nb = 0;
+        for (uint32_t y = 0; y < info.height; y++)
+            for (uint32_t x = 0; x < info.width; x++)
+                if (y == 0 || x == 0 || y + 1 == info.height || x + 1 == info.width) {
+                    const uint8_t *o = &orig[4 * ((size_t)y * info.width + x)];
+                    borda += 0.299 * o[0] + 0.587 * o[1] + 0.114 * o[2], nb++;
+                }
+        if (sdp >= 6.0 && nb && borda / nb < 25.0) {
+            uint8_t amax = 0;
+            for (size_t i = 0; i < npx; i++) amax = std::max(amax, px[4 * i + 3]);
+            if (amax) {
+                for (size_t i = 0; i < npx; i++) {
+                    const uint32_t k = std::min<uint32_t>(255u, px[4 * i + 3] * 255u / amax);
+                    for (int c = 0; c < 3; c++) px[4 * i + c] = (uint8_t)((px[4 * i + c] * k + 127) / 255);
+                }
+                static int pm = 0;
+                if (pm++ < 8) logf("vitart: pack de texturas: cor de %s multiplicada pelo recorte do PNG", g_texpack[key].c_str());
+            }
+        }
+        const uint8_t a = (uint8_t)std::lround(std::min(255.0, mo));
+        for (size_t i = 0; i < npx; i++) px[4 * i + 3] = a;
+        if (fixed++ < 8) logf("vitart: pack de texturas: alfa de %s = %u (uniforme como no Vita)", g_texpack[key].c_str(), a);
+    } else if (sdp < 6.0 || corr < 0.55) {
+        const uint32_t ow = info.width, oh = info.height;
+        for (uint32_t y = 0; y < job->h; y++) {
+            const float fy = std::max(0.f, (y + 0.5f) * oh / job->h - 0.5f);
+            const uint32_t y0 = std::min((uint32_t)fy, oh - 1), y1 = std::min(y0 + 1, oh - 1);
+            const float ty = fy - y0;
+            for (uint32_t x = 0; x < job->w; x++) {
+                const float fx = std::max(0.f, (x + 0.5f) * ow / job->w - 0.5f);
+                const uint32_t x0 = std::min((uint32_t)fx, ow - 1), x1 = std::min(x0 + 1, ow - 1);
+                const float tx = fx - x0;
+                auto A = [&](uint32_t xx, uint32_t yy) { return (float)orig[4 * ((size_t)yy * ow + xx) + 3]; };
+                const float a = (A(x0, y0) * (1 - tx) + A(x1, y0) * tx) * (1 - ty) + (A(x0, y1) * (1 - tx) + A(x1, y1) * tx) * ty;
+                px[4 * ((size_t)y * job->w + x) + 3] = (uint8_t)(a + 0.5f);
+            }
+        }
+        if (fixed++ < 8) logf("vitart: pack de texturas: alfa de %s vindo do Vita (correlação %.2f)", g_texpack[key].c_str(), corr);
+    } else if (mp > 0.5 && std::fabs(mo / mp - 1.0) > 0.06) {
+        const double k = mo / mp;
+        for (size_t i = 3, n = job->px->size(); i < n; i += 4) px[i] = (uint8_t)std::min(255.0, px[i] * k + 0.5);
+        if (fixed++ < 8) logf("vitart: pack de texturas: alfa de %s ajustado ao do Vita (x%.2f)", g_texpack[key].c_str(), k);
+    }
+    w = job->w, h = job->h;
+    g_texpack_bytes += job->px->size();    if (logged++ < 5) logf("vitart: textura trocada pelo pack (%ux%u -> %ux%u)", info.width, info.height, w, h);
+    return job->px;
+}
+static std::map<std::array<uint32_t, 4>, TexEntry> g_texcache;
+static uint64_t content_hash(const uint8_t *p, size_t n, uint64_t h) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        std::memcpy(&v, p + i, 8);
+        h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+    }
+    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h;
+}
+// Hash rápido do conteúdo: descritor, paleta, primeiros e últimos 2 KB e 64 trechos de 64 bytes espalhados.
+// Conferir todos os bytes de todas as texturas a cada quadro custava ~2 ms no GoW2 (centenas de texturas por
+// quadro); o completo agora roda a cada 16 quadros por textura, escalonado (ver o uso abaixo).
+static uint64_t quick_hash(const uint32_t *desc, const uint8_t *p, size_t n, const uint8_t *pal) {
+    uint64_t h = content_hash(reinterpret_cast<const uint8_t *>(desc), 16, 1469598103934665603ull);
+    if (pal) h = content_hash(pal, 1024, h);
+    if (n <= 8192) return content_hash(p, n, h);
+    h = content_hash(p, 2048, h);
+    h = content_hash(p + n - 2048, 2048, h);
+    const size_t step = (n - 4096) / 64;
+    for (size_t i = 0; i < 64; i++) h = content_hash(p + 2048 + i * step, 64, h);
+    return h;
+}
+static uint64_t g_vk_draws = 0, g_vk_skipped = 0, g_pbr_draws = 0, g_text_draws = 0;
+static std::atomic<uint64_t> g_shader_load_ok{0},g_shader_load_missing{0},g_shader_draw_failed{0}; // g_text_draws: texto estreitado (squeeze_text)
+// Censo do que fica de fora (VITART_VK_CENSUS=1): primitivas por tipo e formatos de textura sem decodificador.
+static std::map<std::string, uint64_t> g_census;
+static bool census() {
+    static const bool on = getenv("VITART_VK_CENSUS") != nullptr;
+    return on;
+}
+// Tempo de CPU (ns) por etapa, zerado a cada relatório: onde o quadro gasta.
+static std::atomic<uint64_t> g_t_draw{0}, g_t_gvk{0}, g_t_present{0}, g_t_idx{0}, g_t_attr{0}, g_t_tex{0};
+// partes do "estado+texturas" (medição no celular): conferência por hash, decodificação, pincel, widescreen
+static std::atomic<uint64_t> g_t_hash{0}, g_t_dec{0}, g_t_pinc{0}, g_t_uw{0};
+static std::atomic<uint32_t> g_n_dec{0};
+// texturas decodificadas de novo (já tinham imagem): endereço -> vezes, para o log (quais são e por quê)
+struct Redec { uint32_t vezes = 0, base = 0, w = 0, h = 0, n = 0, mudou = 0, icone = 0; };
+static std::unordered_map<uint32_t, Redec> g_redec;
+static std::mutex g_redec_m;
+static uint64_t now_ns() {
+#if defined(__aarch64__)
+    return vt_now_ns();
+#endif
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static bool vk_on() {
+    if (g_vk < 0) {
+        const char *e = getenv("VITART_VULKAN");
+        g_vk = e && *e == '1';
+        if (g_vk) {
+            const char *d = getenv("VITART_SPV_DIR");
+            g_spv_dir = d ? d : "spv";
+            const char *r = getenv("VITART_RENDERER");
+            gvk::select_backend(r ? r : renderer_choice().c_str());
+            if (!gvk::init(getenv("VITART_VK_VALIDATION") != nullptr, !getenv("VITART_HEADLESS"))) {
+                logf("vitart: renderizador indisponível: %s", gvk::last_error());
+                g_vk = 0;
+            } else {
+                g_shader_ext = gvk::backend() == gvk::Backend::d3d11 ? ".dx11" : ".spv";
+                logf("vitart: renderizador %s ligado (shaders em %s)", gvk::backend_name(), g_spv_dir.c_str());
+            }
+        }
+    }
+    return g_vk == 1;
+}
+
+// Nome do programa no cache: FNV-1a de 64 bits do binário (tools/usse_build_cache.py).
+static std::string spv_name(uint32_t prog) {
+    const uint32_t size = rd32(prog + 8);
+    const uint8_t *b = ptr<uint8_t>(prog);
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (uint32_t i = 0; i < size; i++) h = (h ^ b[i]) * 0x100000001B3ull;
+    char name[64];
+    std::snprintf(name, sizeof name, "%016llx", (unsigned long long)h);
+    return name;
+}
+static std::shared_ptr<std::vector<uint32_t>> spv_read(const std::string &path) {
+    // Files are immutable for this runtime session. Keep their allocations alive
+    // because the Vulkan module fast cache uses the SPIR-V data pointer as key.
+    static std::unordered_map<std::string,std::shared_ptr<std::vector<uint32_t>>> loaded_files;
+    auto cached=loaded_files.find(path);
+    if(cached!=loaded_files.end())return cached->second;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return nullptr;
+    std::vector<char> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (raw.size() < 20 || raw.size()%4) return nullptr;
+    if(path.size()>=4 && path.compare(path.size()-4,4,".spv")==0) {
+        uint32_t magic;std::memcpy(&magic,raw.data(),4);
+        if(magic!=0x07230203u){logf("vitart: SHADER_INVALID_HEADER %s",path.c_str());return nullptr;}
+    }
+    auto code = std::make_shared<std::vector<uint32_t>>(raw.size() / 4);
+    std::memcpy(code->data(), raw.data(), code->size() * 4);
+    return loaded_files.emplace(path,code).first->second;
+}
+
+// Bindings que o SPIR-V amostra como cubo (OpTypeImage com Dim Cube), para o renderizador ligar a vista CUBE.
+static uint32_t spv_cube_mask(const std::vector<uint32_t> &w, uint32_t *usados = nullptr) {
+    std::map<uint32_t, uint32_t> tipo_img, tipo_simg, ponteiro, var_tipo, binding;
+    std::set<uint32_t> cubos;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xFFFF, n = w[i] >> 16;
+        if (!n || i + n > w.size()) break;
+        if (op == 25 && n > 3 && w[i + 3] == 3) cubos.insert(w[i + 1]);          // OpTypeImage, Dim Cube
+        if (op == 27 && n > 2) tipo_simg[w[i + 1]] = w[i + 2];                       // OpTypeSampledImage
+        if (op == 32 && n > 3) ponteiro[w[i + 1]] = w[i + 3];                        // OpTypePointer
+        if (op == 59 && n > 2) var_tipo[w[i + 2]] = w[i + 1];                        // OpVariable
+        if (op == 71 && n > 3 && w[i + 2] == 33) binding[w[i + 1]] = w[i + 3];       // OpDecorate Binding
+        i += n;
+    }
+    uint32_t mask = 0;
+    for (auto &[var, ptr_t] : var_tipo) {
+        auto p = ponteiro.find(ptr_t);
+        if (p == ponteiro.end()) continue;
+        auto si = tipo_simg.find(p->second);
+        const uint32_t img = si != tipo_simg.end() ? si->second : p->second;
+        auto b = binding.find(var);
+        if (cubos.count(img) && b != binding.end() && b->second < 32) mask |= 1u << b->second;
+        // qualquer imagem amostrada (tipo de ponteiro para SampledImage) conta como binding usado
+        if (usados && si != tipo_simg.end() && b != binding.end() && b->second < 32) *usados |= 1u << b->second;
+    }
+    return mask;
+}
+static std::unordered_map<uint32_t, uint32_t> g_cube_mask, g_used_mask; // por programa
+static std::shared_ptr<std::vector<uint32_t>> spv_of(uint32_t prog) {
+    auto it = g_spv.find(prog);
+    if (it != g_spv.end()) return it->second;
+    const uint32_t size = rd32(prog + 8);
+    const uint8_t *b = ptr<uint8_t>(prog);
+    const std::string name = spv_name(prog);
+    std::shared_ptr<std::vector<uint32_t>> code = spv_read(g_spv_dir + "/" + name + g_shader_ext);
+    if (!code) {
+        ++g_shader_load_missing;
+        std::error_code ec;
+        std::filesystem::create_directories(g_spv_dir + "/miss",ec);
+        std::ofstream o(g_spv_dir + "/miss/" + name + ".gxp", std::ios::binary);
+        o.write(reinterpret_cast<const char *>(b), size);
+        logf("vitart: programa 0x%08x sem %s no cache (%s)", prog, g_shader_ext.c_str() + 1, name.c_str());
+    } else if (getenv("VITART_D3D11_LOG")) {
+        logf("d3d11 dbg: programa %s -> %p", name.c_str(), (const void *)code->data()); // casa com o fs/vs do registro
+    }
+    if (code) {
+        ++g_shader_load_ok;
+        uint32_t usados = 0;
+        g_cube_mask[prog] = spv_cube_mask(*code, &usados);
+        g_used_mask[prog] = usados;
+    }
+    return g_spv[prog] = code;
+}
+
+// ------------------------------------------------------------------ PBR (pbr.h, docs/pbr.md)
+// Variante PBR do fragmento (<hash>.pbr.spv, gerada pelo usse_build_cache.py); nula se não existe.
+static std::unordered_map<uint32_t, std::shared_ptr<std::vector<uint32_t>>> g_spv_pbr;
+// VITART_PBR_AB=1 com VITART_VK_DUMP: depois de cada captura, 4 quadros sem PBR e o último também é gravado
+// (comparar com e sem PBR na mesma cena, um quadro de distância).
+static bool g_pbr_ab_off = false;
+// Por que um desenho com textura difusa não recebeu PBR (relatório a cada 10 s): sem material, blend,
+// sem variante .pbr.spv, sem projeção em perspectiva.
+static uint64_t g_pbr_why[4] = {};
+static std::map<uint32_t, uint64_t> g_pbr_blends; // blends recusados (diagnóstico)
+static std::shared_ptr<std::vector<uint32_t>> spv_pbr_of(uint32_t prog) {
+    auto it = g_spv_pbr.find(prog);
+    if (it != g_spv_pbr.end()) return it->second;
+    auto code = spv_read(g_spv_dir + "/" + spv_name(prog) + ".pbr" + g_shader_ext);
+    static int missing = 0;
+    if (!code) {
+        // o .spv normal pode ter vindo de uma captura que não existe mais: o programa vai para miss/ e a
+        // próxima rodada do usse_build_cache.py gera a variante (sem textura difusa ele só o ignora)
+        const std::string gxp = g_spv_dir + "/miss/" + spv_name(prog) + ".gxp";
+        std::error_code ec;
+        if (!std::filesystem::exists(gxp, ec)) {
+            std::filesystem::create_directories(g_spv_dir + "/miss", ec);
+            std::ofstream o(gxp, std::ios::binary);
+            o.write(reinterpret_cast<const char *>(ptr<uint8_t>(prog)), rd32(prog + 8));
+        }
+        if (missing++ < 3)
+            logf("vitart: PBR: sem %s.pbr%s no cache (rode tools/usse_build_cache.py de novo)", spv_name(prog).c_str(),
+                 g_shader_ext.c_str());
+    }
+    return g_spv_pbr[prog] = code;
+}
+// O que o PBR lê dos parâmetros de um programa: o recurso da textura difusa (fragmento) e as palavras
+// de g_Projection e das luzes no default uniform buffer (vértice, contêiner 14).
+struct PbrProgInfo {
+    int diffuse = -1;
+    pbr::VertexInfo vi;
+};
+static const PbrProgInfo &pbr_prog(uint32_t prog) {
+    static std::unordered_map<uint32_t, PbrProgInfo> cache;
+    auto it = cache.find(prog);
+    if (it != cache.end()) return it->second;
+    PbrProgInfo info;
+    const uint32_t n = rd32(prog + 0x24);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t p = gxp_param(prog, i);
+        const char *name = gstr(p + rd32(p));
+        const uint32_t cat = *ptr<uint8_t>(p + 4) & 15, cont = *ptr<uint8_t>(p + 5) >> 4;
+        const int res = (int)rd32(p + 12);
+        if (cat == 2 && !std::strcmp(name, "sTextureSampler")) info.diffuse = res;
+        if (cat == 1 && cont != 14 && !std::strcmp(name, "g_Transforms")) {
+            // fora do contêiner 14: o buffer do contêiner começa no byte ldst_val do bloco (tabela em +0x78/+0x7C)
+            const uint32_t nb = rd32(prog + 0x78), tb = prog + 0x7C + rd32(prog + 0x7C);
+            for (uint32_t b = 0; b < nb && b < 16; b++)
+                if ((rd32(tb + 8 * b) & 0xFFFF) == cont) info.vi.transforms = (int)(rd32(tb + 8 * b + 4) / 4) + res;
+            continue;
+        }
+        if (cat != 1 || cont != 14) continue;
+        if (!std::strcmp(name, "g_Projection")) info.vi.proj = res;
+        else if (!std::strcmp(name, "g_ViewProjection")) info.vi.view_proj = res;
+        else if (!std::strcmp(name, "g_mWVP_VS")) info.vi.wvp = res;
+        else if (!std::strcmp(name, "g_Transforms")) info.vi.transforms = res;
+        else if (!std::strcmp(name, "g_LightDir")) info.vi.light_dir = res;
+        else if (!std::strcmp(name, "g_LightColor")) info.vi.light_color = res;
+        else if (!std::strcmp(name, "g_Ambient")) info.vi.ambient = res;
+    }
+    return cache[prog] = info;
+}
+// O PBR só entra em superfícies opacas: sem blend, ONE/ZERO ou o pré-multiplicado ONE/ONE_MINUS_SRC_ALPHA,
+// que é o modo do GoW para o cenário e os personagens (0x0051110f, medido: 90% dos desenhos com material).
+// Aditivo, multiplicativo (fogo, brilho, sombras pintadas) e o alfa comum SRC_ALPHA (névoa, fumaça, chuva)
+// ficam com a cor original: com PBR a névoa sumia.
+static bool pbr_blend_ok(const gvk::Draw &d) {
+    if (!d.has_blend || ((d.blend >> 8) & 15) == 0) return true;
+    const uint32_t src = (d.blend >> 16) & 15, dst = (d.blend >> 20) & 15;
+    return src == 1 && (dst == 0 || dst == 5);
+}
+
+// Formato de atributo (SceGxmAttributeFormat) -> float, normalizado quando pedido.
+static float attr_value(const uint8_t *p, uint32_t fmt, uint32_t i) {
+    switch (fmt) {
+    case 0: return p[i];
+    case 1: return (int8_t)p[i];
+    case 2: return reinterpret_cast<const uint16_t *>(p)[i];
+    case 3: return reinterpret_cast<const int16_t *>(p)[i];
+    case 4: return p[i] / 255.0f;
+    case 5: return std::max(-1.0f, (int8_t)p[i] / 127.0f);
+    case 6: return reinterpret_cast<const uint16_t *>(p)[i] / 65535.0f;
+    case 7: return std::max(-1.0f, reinterpret_cast<const int16_t *>(p)[i] / 32767.0f);
+    case 8: {
+        const uint16_t hbits = reinterpret_cast<const uint16_t *>(p)[i];
+        const uint32_t s = (hbits >> 15) & 1, e = (hbits >> 10) & 31, m = hbits & 1023;
+        float v = e == 0 ? std::ldexp((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : std::ldexp((float)(m | 1024), (int)e - 25);
+        return s ? -v : v;
+    }
+    case 9: return reinterpret_cast<const float *>(p)[i];
+    case 10: return p[i];
+    case 11: return (int8_t)p[i];
+    case 12: return reinterpret_cast<const uint16_t *>(p)[i];
+    case 13: return reinterpret_cast<const int16_t *>(p)[i];
+    case 14: return (float)reinterpret_cast<const uint32_t *>(p)[i];
+    case 15: return (float)reinterpret_cast<const int32_t *>(p)[i];
+    default: return 0.0f;
+    }
+}
+static uint32_t attr_size(uint32_t fmt) { return fmt <= 1 || fmt == 4 || fmt == 5 || fmt == 10 || fmt == 11 ? 1 : (fmt == 9 || fmt >= 14) ? 4 : 2; }
+
+// Diagnóstico de skinning: neste shader, MatrixIndex já é o índice da primeira
+// linha vec4. O USSE calcula o deslocamento em bytes antes do VLDST.
+static bool cpu_skin_vertices(std::vector<float> &attrs, const std::vector<std::string> &names,
+                              uint32_t vertex_count, uint8_t *packed, uint32_t packed_size,
+                              uint32_t joint_offset, uint32_t joint_rows, uint32_t program) {
+    size_t pos_at = names.size(), weight_at = names.size(), index_at = names.size();
+    std::vector<size_t> direction_attrs;
+    for (size_t i = 0; i < names.size(); ++i) {
+        const std::string &n = names[i];
+        if (n.find("position") != std::string::npos || n.find("Position") != std::string::npos ||
+            n.find(".Pos") != std::string::npos) pos_at = i;
+        if (n.find("weight") != std::string::npos || n.find("Weight") != std::string::npos) weight_at = i;
+        if (n.find("matrixIndex") != std::string::npos || n.find("MatrixIndex") != std::string::npos) index_at = i;
+        if (n.find("normal") != std::string::npos || n.find("Normal") != std::string::npos ||
+            n.find("tangent") != std::string::npos || n.find("Tangent") != std::string::npos ||
+            n.find("binormal") != std::string::npos || n.find("Binormal") != std::string::npos)
+            direction_attrs.push_back(i);
+    }
+    const uint64_t need = (uint64_t)names.size() * vertex_count * 4u;
+    if (pos_at == names.size() || weight_at == names.size() || index_at == names.size() ||
+        need > attrs.size() || !packed || joint_offset > packed_size || packed_size - joint_offset < 48u) return false;
+
+    // Joint é array linear de linhas vec4. MatrixIndex aponta diretamente para a
+    // primeira linha de três consecutivas (o USSE já faz a escala de endereço).
+    uint32_t declared_rows = 0;
+    const uint32_t nparams = rd32(program + 0x24);
+    for (uint32_t i = 0; i < nparams; ++i) {
+        const uint32_t q = gxp_param(program, i);
+        const uint8_t *qb = ptr<uint8_t>(q);
+        if ((qb[4] & 15) == 1 && !std::strcmp(gstr(q + rd32(q)), "Joint")) {
+            // O array GXP declara quantidade de ossos (matrizes 3x4).
+            declared_rows = std::max(1u, rd32(q + 8)) * 3u;
+            break;
+        }
+    }
+    if (!declared_rows || joint_offset > packed_size) return false;
+    const uint32_t available_rows = (packed_size - joint_offset) / 16u;
+    const uint32_t max_rows = std::min(available_rows, std::max(declared_rows, joint_rows));
+    if (max_rows < 3u) return false;
+    const float identity[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
+    float before0[3] = {}, after0[3] = {};
+    uint32_t valid_vertices = 0, fallback_vertices = 0;
+    for (uint32_t vi = 0; vi < vertex_count; ++vi) {
+        float *pos = &attrs[(pos_at * vertex_count + vi) * 4u];
+        if (vi == 0) { before0[0] = pos[0]; before0[1] = pos[1]; before0[2] = pos[2]; }
+        const float *weights = &attrs[(weight_at * vertex_count + vi) * 4u];
+        const float *indices = &attrs[(index_at * vertex_count + vi) * 4u];
+        float wsum = 0.0f;
+        bool valid_influence[4] = {};
+        std::array<std::array<float, 12>, 4> matrices{};
+        // Filtra cada osso ANTES da soma dos pesos. A paleta do jogo contém
+        // algumas linhas NaN; uma única influência inválida não pode envenenar
+        // a posição inteira nem deixar MatrixIndex original chegar ao shader.
+        for (int k = 0; k < 4; ++k) {
+            const float fi = indices[k], wk = weights[k];
+            if (!std::isfinite(fi) || fi < 0.0f || !std::isfinite(wk) || wk <= 0.0f) continue;
+            // MatrixIndex identifica o osso. Cada osso ocupa três linhas vec4
+            // consecutivas na paleta Joint (matriz 3x4, 48 bytes).
+            const uint32_t bone_index = (uint32_t)(fi + 0.5f);
+            if (max_rows < 3u || bone_index > (max_rows - 3u) / 3u) continue;
+            const uint32_t first_row = bone_index * 3u;
+            std::memcpy(matrices[k].data(), packed + joint_offset + (size_t)first_row * 16u, 48u);
+            bool matrix_finite = true;
+            for (float value : matrices[k])
+                if (!std::isfinite(value)) { matrix_finite = false; break; }
+            if (!matrix_finite) continue;
+            valid_influence[k] = true;
+            wsum += wk;
+        }
+        float *w = &attrs[(weight_at * vertex_count + vi) * 4u];
+        float *ix = &attrs[(index_at * vertex_count + vi) * 4u];
+        if (!(wsum > 1.0e-6f) || !std::isfinite(wsum)) {
+            ++fallback_vertices;
+            // Sem osso válido: preserva a posição de origem (identidade).
+            // O shader recebe peso 1 no osso 0, que também é neutralizado abaixo.
+            w[0] = 1.0f; w[1] = w[2] = w[3] = 0.0f;
+            ix[0] = ix[1] = ix[2] = ix[3] = 0.0f;
+            continue;
+        }
+        ++valid_vertices;
+        const float source_pos[4] = {pos[0], pos[1], pos[2], 1.0f};
+        float out_pos[3] = {};
+        std::array<std::array<float, 3>, 16> out_dirs{};
+        const size_t dir_count = std::min<size_t>(direction_attrs.size(), out_dirs.size());
+        for (int k = 0; k < 4; ++k) {
+            if (!valid_influence[k]) continue;
+            const float wk = weights[k] / wsum;
+            const float *m = matrices[k].data();
+            for (int r = 0; r < 3; ++r)
+                out_pos[r] += wk * (m[r*4+0]*source_pos[0] + m[r*4+1]*source_pos[1] +
+                                    m[r*4+2]*source_pos[2] + m[r*4+3]);
+            for (size_t di = 0; di < dir_count; ++di) {
+                const float *v = &attrs[(direction_attrs[di] * vertex_count + vi) * 4u];
+                for (int r = 0; r < 3; ++r)
+                    out_dirs[di][r] += wk * (m[r*4+0]*v[0] + m[r*4+1]*v[1] + m[r*4+2]*v[2]);
+            }
+        }
+        if (std::isfinite(out_pos[0]) && std::isfinite(out_pos[1]) && std::isfinite(out_pos[2])) {
+            pos[0] = out_pos[0]; pos[1] = out_pos[1]; pos[2] = out_pos[2]; pos[3] = 1.0f;
+        } else {
+            // Fallback seguro: a malha continua visível sem deformação neste vértice.
+            pos[3] = 1.0f;
+        }
+        for (size_t di = 0; di < dir_count; ++di) {
+            float *dst = &attrs[(direction_attrs[di] * vertex_count + vi) * 4u];
+            const float len2 = out_dirs[di][0]*out_dirs[di][0] + out_dirs[di][1]*out_dirs[di][1] + out_dirs[di][2]*out_dirs[di][2];
+            if (len2 > 1.0e-12f && std::isfinite(len2)) {
+                const float inv = 1.0f / std::sqrt(len2);
+                dst[0] = out_dirs[di][0]*inv; dst[1] = out_dirs[di][1]*inv; dst[2] = out_dirs[di][2]*inv;
+            }
+        }
+        if (vi == 0) { after0[0] = pos[0]; after0[1] = pos[1]; after0[2] = pos[2]; }
+        w[0] = 1.0f; w[1] = w[2] = w[3] = 0.0f;
+        ix[0] = ix[1] = ix[2] = ix[3] = 0.0f;
+    }
+    std::memcpy(packed + joint_offset, identity, sizeof identity);
+    static std::unordered_set<uint32_t> output_logged;
+    if (output_logged.insert(program).second)
+        logf("vitart: CPU_SKIN_OUTPUT vp=%08x v0_before=%.4f,%.4f,%.4f v0_after=%.4f,%.4f,%.4f valid=%u fallback=%u joint_offset=%u max_rows=%u",
+             program, before0[0], before0[1], before0[2], after0[0], after0[1], after0[2], valid_vertices, fallback_vertices, joint_offset, max_rows);
+    static std::unordered_set<uint32_t> logged;
+    if (logged.size() < 64 && logged.insert(program).second)
+        logf("vitart: CPU_SKIN_ACTIVE vp=%08x vertices=%u position=%zu weight=%zu matrixIndex=%zu directions=%zu joint_offset=%u rows=%u", 
+             program, vertex_count, pos_at, weight_at, index_at, direction_attrs.size(), joint_offset, max_rows);
+    return true;
+}
+
+// MatrixIndex do FIFA15 é U8 CRU, não U8N. O valor identifica o osso;
+// a paleta Joint armazena cada osso como três linhas vec4 consecutivas.
+static uint32_t gxm_draw_attr_format(uint32_t, uint32_t, uint32_t fmt) { return fmt; }
+
+// O GoW empacota vértices sem alinhamento: stride 19, com half floats nos bytes 3 e 11. O Vulkan exige que o
+// endereço de cada componente seja múltiplo do tamanho dele; a NVIDIA lê assim mesmo, a AMD (RADV, AMDVLK, Steam
+// Deck) busca do endereço arredondado e o vértice vira lixo: cores de arco-íris por triângulo na geometria
+// iluminada (captura F9 de uma RX 9070 XT, quadro 27790: 610 de 675 desenhos). Os streams com atributo
+// desalinhado são copiados para um layout alinhado a 4 bytes (só os atributos usados, na mesma ordem).
+// hash rápido de um trecho de memória (8 bytes por vez): conferir se o vértice mudou
+static uint64_t hash_rapido(const uint8_t *p, size_t n) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0xff51afd7ed558ccdull;
+        h ^= h >> 32;
+    }
+    uint64_t w = 0;
+    std::memcpy(&w, p + i, n - i);
+    h = (h ^ w) * 0xc4ceb9fe1a85ec53ull;
+    return h ^ (h >> 29);
+}
+
+// O "1" do quarto componente em cada formato (o que o Vulkan põe no w quando o formato tem 3 componentes)
+static void attr_one(uint8_t *p, uint32_t fmt) {
+    switch (fmt) {
+    case 0: case 1: p[0] = 1; break;
+    case 2: case 3: { const uint16_t v = 1; std::memcpy(p, &v, 2); break; }
+    case 4: p[0] = 255; break;
+    case 5: p[0] = 127; break;
+    case 6: { const uint16_t v = 65535; std::memcpy(p, &v, 2); break; }
+    case 7: { const uint16_t v = 32767; std::memcpy(p, &v, 2); break; }
+    case 8: { const uint16_t v = 0x3C00; std::memcpy(p, &v, 2); break; }
+    case 9: { const float v = 1.f; std::memcpy(p, &v, 4); break; }
+    case 10: case 11: p[0] = 1; break;
+    case 12: case 13: { const uint16_t v = 1; std::memcpy(p, &v, 2); break; }
+    case 14: case 15: { const uint32_t v = 1; std::memcpy(p, &v, 4); break; }
+    default: break;
+    }
+}
+
+// expand (por atributo, na ordem de attrs): formato de 3 componentes que a GPU não lê como vértice (o driver da
+// Qualcomm não tem R8G8B8/R16G16B16) vai com 4, o quarto = 1. Antes, um atributo assim mandava o desenho inteiro
+// para a conversão em float na CPU (4 a 10 ms por quadro numa Adreno 619).
+static void realign_streams(std::vector<gvk::VertexStream> &streams, std::vector<gvk::VertexAttr> &attrs, uint32_t nv,
+                            std::vector<std::vector<uint8_t>> &store, const std::vector<uint8_t> *expand = nullptr,
+                            uint32_t instances = 1) {
+    static const bool off = getenv("VITART_VK_NO_REALIGN") != nullptr; // comparação: o layout cru como antes
+    struct Realinhado {
+        uint64_t h = 0;
+        std::vector<uint8_t> out;
+    };
+    static thread_local std::unordered_map<uint64_t, Realinhado> cache;
+    static thread_local size_t cache_bytes = 0;
+    // teto de memória: esvazia antes de olhar os streams deste desenho (nenhum ponteiro dele aponta para o cache ainda;
+    // os desenhos anteriores já foram copiados para o anel pelo gvk::draw)
+    if (cache_bytes > (96u << 20) || cache.size() > 20000) cache.clear(), cache_bytes = 0;
+    for (uint32_t b = 0; b < streams.size(); b++) {
+        gvk::VertexStream &st = streams[b];
+        bool bad = false, alarga = false;
+        std::vector<gvk::VertexAttr *> mine;
+        std::vector<uint8_t> exp_mine;
+        for (size_t ai = 0; ai < attrs.size(); ai++) {
+            gvk::VertexAttr &a = attrs[ai];
+            if (a.stream != b) continue;
+            mine.push_back(&a);
+            const uint8_t e = expand && ai < expand->size() ? (*expand)[ai] : 0;
+            exp_mine.push_back(e);
+            if (e) alarga = true;
+            const uint32_t cs = attr_size(a.fmt);
+            if (a.offset % cs || st.stride % cs) bad = true;
+        }
+        if (off && !alarga) continue;
+        if ((!bad && !alarga) || mine.empty()) continue;
+        {   // em ordem de offset, levando junto a marca de alargar
+            std::vector<size_t> ord(mine.size());
+            for (size_t i = 0; i < ord.size(); i++) ord[i] = i;
+            std::sort(ord.begin(), ord.end(), [&](size_t x, size_t y) { return mine[x]->offset < mine[y]->offset; });
+            std::vector<gvk::VertexAttr *> m2;
+            std::vector<uint8_t> e2;
+            for (size_t i : ord) m2.push_back(mine[i]), e2.push_back(exp_mine[i]);
+            mine.swap(m2), exp_mine.swap(e2);
+        }
+        std::vector<uint32_t> old_off(mine.size()), bytes(mine.size()), copia(mine.size());
+        uint32_t cur = 0;
+        for (size_t i = 0; i < mine.size(); i++) {
+            old_off[i] = mine[i]->offset;
+            const uint32_t cs = attr_size(mine[i]->fmt);
+            bytes[i] = cs * mine[i]->comps;             // no layout novo (4 componentes se alargado)
+            copia[i] = vt::repack_source_size(exp_mine[i],bytes[i],mine[i]->comps); // o que vem do vértice original
+            mine[i]->offset = cur;
+            cur = (cur + bytes[i] + 3) & ~3u;
+        }
+        const uint32_t ns = cur ? cur : 4;
+        const uint32_t element_count = st.per_instance ? std::max(1u, instances) : nv;
+        // Cache por conteúdo: as malhas do GoW (vértices de 11 e 19 bytes) são as mesmas quadro após quadro, e
+        // copiar cada vértice atributo por atributo em todo desenho custava 4 a 10 ms por quadro numa Adreno 619.
+        // Conferir o conteúdo (hash rápido do trecho de origem) é várias vezes mais barato que refazer a cópia.
+        static const bool sem_cache = getenv("VITART_VK_NO_REALIGN_CACHE") != nullptr;
+        uint64_t chave = ((uint64_t)(uintptr_t)st.data * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)st.stride << 1) ^ ((uint64_t)element_count << 20) ^
+                         ((uint64_t)ns << 48);
+        for (size_t i = 0; i < mine.size(); i++)
+            chave = (chave ^ (old_off[i] | (uint64_t)copia[i] << 12 | (uint64_t)exp_mine[i] << 24 | (uint64_t)mine[i]->offset << 32 |
+                              (uint64_t)mine[i]->fmt << 48)) * 1099511628211ull;
+        const uint64_t hs = sem_cache ? 0 : hash_rapido(st.data, st.size);
+        if (!sem_cache) {
+            auto it = cache.find(chave);
+            if (it != cache.end() && it->second.h == hs && it->second.out.size() == (size_t)element_count * ns) {
+                st.data = it->second.out.data();
+                st.stride = ns;
+                st.size = (uint32_t)it->second.out.size();
+                continue;
+            }
+        }
+        std::vector<uint8_t> &dst = sem_cache ? store.emplace_back((size_t)element_count * ns, 0) : cache[chave].out;
+        if (!sem_cache) {
+            cache_bytes -= std::min(cache_bytes, dst.size());
+            dst.assign((size_t)element_count * ns, 0);
+            cache_bytes += dst.size();
+            cache[chave].h = hs;
+        }
+        for (uint32_t v = 0; v < element_count; v++) {
+            const uint8_t *src = st.data + (size_t)v * st.stride;
+            uint8_t *out = dst.data() + (size_t)v * ns;
+            for (size_t i = 0; i < mine.size(); i++) {
+                if (exp_mine[i] & 0x20) {
+                    const uint32_t f0=exp_mine[i]&15;
+                    for(uint32_t ch=0;ch<mine[i]->comps;ch++){
+                        const uint32_t word=vt::widen_vertex_integer(src+old_off[i],f0,ch);
+                        std::memcpy(out+mine[i]->offset+ch*4,&word,4);
+                    }
+                    continue;
+                }
+                if (exp_mine[i] & 0x10) { // formato sem suporte: este atributo vira float (o resto segue cru)
+                    const uint32_t f0 = exp_mine[i] & 0x0F;
+                    float *o = reinterpret_cast<float *>(out + mine[i]->offset);
+                    for (uint32_t ch = 0; ch < mine[i]->comps; ch++) o[ch] = attr_value(src + old_off[i], f0, ch);
+                    continue;
+                }
+                std::memcpy(out + mine[i]->offset, src + old_off[i], copia[i]);
+                if (exp_mine[i] == 1) attr_one(out + mine[i]->offset + copia[i], mine[i]->fmt);
+            }
+        }
+        static bool avisou = false;
+        if (!avisou) {
+            avisou = true;
+            vt::logf("vitart: vértices desalinhados realinhados (stride %u -> %u; exigência do Vulkan, a AMD lê lixo sem isso)",
+                     st.stride, ns);
+        }
+        st.data = dst.data();
+        st.stride = ns;
+        st.size = (uint32_t)dst.size();
+    }
+}
+
+// Texto na proporção certa. A interface (FLP) é feita para 4:3 e o jogo estica tudo na largura do alvo 16:9; as
+// letras saíam 1,33x mais largas. O shader da interface repassa a posição (a CPU do jogo já manda em coordenada
+// de tela), então dá para estreitar aqui, numa cópia dos vértices: os glifos de cada desenho com o atlas da fonte
+// viram linhas (triângulos ligados = um glifo; glifos lado a lado na mesma altura = uma linha) e cada linha
+// encolhe na largura em volta da âncora: o centro se ela está centralizada na tela, senão a borda do lado em que
+// está. Espaçamento e alinhamento continuam os do jogo; molduras, barras e ícones de malha ficam como estão.
+// VITART_TEXTO_ESTICADO=1 desliga.
+// Shader que repassa a posição (a interface: a CPU do jogo já manda em coordenada de tela): location do atributo
+// "position" e nenhuma matriz nos uniforms; -1 se não é. Em cache por programa.
+static int ui_pos_attr(uint32_t prog) {
+    static std::unordered_map<uint32_t, int> cache;
+    auto it = cache.find(prog);
+    if (it != cache.end()) return it->second;
+    int pos = -1, k = 0;
+    bool matriz = false;
+    std::string nomes;
+    const uint32_t np = rd32(prog + 0x24);
+    for (uint32_t i = 0; i < np; i++) {
+        const uint32_t p = gxp_param(prog, i);
+        const uint32_t cat = *ptr<uint8_t>(p + 4) & 15;
+        std::string name = gstr(p + rd32(p));
+        nomes += (nomes.empty() ? "" : " ") + name;
+        for (char &ch : name) ch = (char)std::tolower((unsigned char)ch);
+        if (cat == 0) {
+            if (pos < 0 && name.find("position") != std::string::npos) pos = k;
+            k++;
+        } else if (cat == 1 && (name.find("proj") != std::string::npos || name.find("transform") != std::string::npos ||
+                                name.find("world") != std::string::npos || name.find("view") != std::string::npos ||
+                                name.find("mat") != std::string::npos)) {
+            matriz = true;
+        }
+    }
+    if (matriz) pos = -1;
+    if (getenv("VITART_UI_LOG") && pos >= 0) logf("vitart: shader de interface 0x%08x: %s", prog, nomes.c_str());
+    return cache[prog] = pos;
+}
+// o HUD de verdade é o FlashUI (atributos aPosition/aTexCoord); os "input.position" são passes do motor (névoa,
+// resolve, sombras) que já cobrem a tela larga
+static bool flash_ui(uint32_t prog) {
+    static std::unordered_map<uint32_t, bool> cache;
+    auto it = cache.find(prog);
+    if (it != cache.end()) return it->second;
+    bool r = false;
+    const uint32_t np = rd32(prog + 0x24);
+    for (uint32_t i = 0; i < np; i++) {
+        const uint32_t p = gxp_param(prog, i);
+        if ((*ptr<uint8_t>(p + 4) & 15) == 0 && !std::strcmp(gstr(p + rd32(p)), "aPosition")) r = true;
+    }
+    return cache[prog] = r;
+}
+static void squeeze_text(gvk::Draw &d, uint32_t prog, std::vector<uint8_t> &copy) {
+    static const bool off = getenv("VITART_TEXTO_ESTICADO") != nullptr;
+    if (off || !d.target_w || !d.target_h || !d.vertex_count || !d.index_data) return;
+    const float s = (4.f / 3.f) / ((float)d.target_w / (float)d.target_h);
+    if (s > 0.99f) return; // alvo 4:3 (ou mais estreito): nada esticado
+    const int pos = ui_pos_attr(prog);
+    if (pos < 0) return;
+    if (squeeze_text_lines(d, pos, s, copy)) g_text_draws++;
+}
+
+// Ultrawide (gvk::aspect_widen): nos alvos de tela, a projeção dos shaders 3D ganha campo de visão na largura (a linha
+// x de g_Projection / g_ViewProjection dividida por W, numa cópia dos uniforms) e o HUD encolhe de volta, preso ao
+// lado em que está (squeeze_hud_x). O guest continua desenhando nos 720x408 dele; o host é W vezes mais largo.
+static uint64_t g_uw_proj = 0, g_uw_hud = 0;
+static HudGrupos g_hud2d, g_hud3d; // caixas do HUD por quadro: o lado é o da linha/painel, não o de cada desenho
+static bool alvo_de_tela_g(uint32_t w, uint32_t h) { return h && w * 100 >= h * 170 && w * 100 <= h * 182; }
+// HUD 3D (o do GoW1 é geometria com g_Projection presa à câmera, ~14 unidades à frente): os vértices vão para a tela
+// na CPU com g_Transforms[0] e a projeção original. Peça perto da câmera, sem gravar profundidade e que não cobre a tela
+// = HUD; devolve o lado (-1 borda esquerda, 1 direita, 0 centro) ou 2 se não é HUD.
+static int ancora_hud_3d(const gvk::Draw &d, uint32_t vprog, uint32_t vuniform, uint32_t words, const pbr::VertexInfo &vi,
+                         const float *P, const int *xr, const int *wr, const int *yr) {
+    if (d.depth_write || !d.vertex_count || d.vertex_count > 4096) return 2;
+    int loc = -1, k = 0;
+    const uint32_t np = rd32(vprog + 0x24);
+    for (uint32_t i = 0; i < np; i++) {
+        const uint32_t pp = gxp_param(vprog, i);
+        if ((*ptr<uint8_t>(pp + 4) & 15) != 0) continue;
+        std::string name = gstr(pp + rd32(pp));
+        for (char &ch : name) ch = (char)std::tolower((unsigned char)ch);
+        if (loc < 0 && name.find("pos") != std::string::npos) loc = k;
+        k++;
+    }
+    if (loc < 0) return 2;
+    const float *T = vi.transforms >= 0 && (uint32_t)vi.transforms + 16 <= words ? ptr<float>(vuniform) + vi.transforms : nullptr;
+    const uint8_t *base = nullptr;
+    uint32_t stride = 0, fmt = 9;
+    const float *cpu = nullptr;
+    if (d.raw_attrs.empty()) {
+        if ((uint32_t)loc >= d.attr_count) return 2;
+        cpu = d.attrs + (size_t)loc * d.vertex_count * 4;
+    } else {
+        const gvk::VertexAttr *a = nullptr;
+        for (const auto &x : d.raw_attrs)
+            if (x.location == (uint32_t)loc) a = &x;
+        if (!a || a->comps < 3) return 2;
+        const gvk::VertexStream &st = d.raw_streams[a->stream];
+        base = st.data + a->offset, stride = st.stride, fmt = a->fmt;
+    }
+    float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f, z0 = 1e30f, z1 = -1e30f;
+    static const uint32_t dq = getenv("VITART_UI_LOG_QUADRO") ? (uint32_t)atoi(getenv("VITART_UI_LOG_QUADRO")) : 0;
+    const bool diag = dq && g_present_frame.load() + 1 >= dq && g_present_frame.load() <= dq + 1;
+    for (uint32_t v = 0; v < d.vertex_count; v++) {
+        float q[3];
+        for (int c = 0; c < 3; c++) q[c] = cpu ? cpu[4 * v + c] : attr_value(base + (size_t)v * stride, fmt, c);
+        float e[4] = {q[0], q[1], q[2], 1.f};
+        if (T)
+            for (int r = 0; r < 3; r++) e[r] = T[r] * q[0] + T[4 + r] * q[1] + T[8 + r] * q[2] + T[12 + r];
+        z0 = std::min(z0, e[2]), z1 = std::max(z1, e[2]);
+        if (!diag && z1 - z0 > 0.5f) return 2; // não é plana: cenário (sai cedo, isto roda em todo desenho sem profundidade)
+        if (!std::isfinite(e[2])) return 2;
+        const float cx = P[xr[0]] * e[0] + P[xr[1]] * e[1] + P[xr[2]] * e[2] + P[xr[3]];
+        const float cw = P[wr[0]] * e[0] + P[wr[1]] * e[1] + P[wr[2]] * e[2] + P[wr[3]];
+        if (!(cw > 1e-4f)) { if (!diag) return 2; continue; }
+        x0 = std::min(x0, cx / cw), x1 = std::max(x1, cx / cw);
+        const float cy = P[yr[0]] * e[0] + P[yr[1]] * e[1] + P[yr[2]] * e[2] + P[yr[3]];
+        y0 = std::min(y0, cy / cw), y1 = std::max(y1, cy / cw);
+    }
+    if (diag)
+        if (FILE *lf = std::fopen("hud3d.log", "a"))
+            std::fprintf(lf, "%08x nv %u z %.1f..%.1f x %.2f..%.2f T %d fmt %u P x[%.3f %.3f %.3f %.3f] w[%.3f %.3f %.3f %.3f]%c", vprog,
+                         d.vertex_count, z0, z1, x0, x1, T ? 1 : 0, fmt, P[xr[0]], P[xr[1]], P[xr[2]], P[xr[3]], P[wr[0]], P[wr[1]],
+                         P[wr[2]], P[wr[3]], 10),
+                std::fclose(lf);
+    if (x0 > x1 || x1 - x0 >= 1.9f || z1 - z0 > 0.5f) return 2; // HUD = peça plana (sprites expandidos no shader)
+    // profundidade do HUD: a mais repetida entre as peças planas do quadro anterior (no GoW1, -1128,3); partículas
+    // também são planas, mas cada uma numa profundidade
+    // pontuação por profundidade com esquecimento (10% por quadro): o HUD aparece todo quadro na mesma, partículas não
+    static uint32_t quadro = UINT32_MAX;
+    static std::map<int, float> pontos;
+    static float hud_z = NAN;
+    if (const uint32_t f = g_present_frame.load(); f != quadro) {
+        float melhor = 0;
+        float z = NAN;
+        for (auto it = pontos.begin(); it != pontos.end();) {
+            it->second *= 0.9f;
+            if (it->second > melhor) melhor = it->second, z = (float)it->first / 10.f;
+            it = it->second < 0.05f ? pontos.erase(it) : std::next(it);
+        }
+        hud_z = melhor >= 4.f ? z : NAN, quadro = f;
+    }
+    pontos[(int)std::lround(z0 * 10.f)] += 1.f;
+    if (!(std::fabs(z0 - hud_z) < 1.f)) return 2;
+    // lado pelo grupo (a linha de texto, o painel) que esta peça formava com as outras no quadro anterior: o GoW1 manda
+    // uma letra ou um trecho por desenho
+    g_hud3d.quadro(g_present_frame.load());
+    float gx0 = x0, gx1 = x1;
+    g_hud3d.expandir(gx0, gx1, y0, y1);
+    const float c = 0.5f * (gx0 + gx1);
+    const int r = (gx0 < -0.02f && gx1 > 0.02f) || std::fabs(c) <= 0.1f ? 0 : c < 0 ? -1 : 1;
+    if (diag)
+        if (FILE *lf = std::fopen("hud3d.log", "a")) std::fprintf(lf, "  plano z %.1f hud_z %.1f -> %d%c", z0, hud_z, r, 10), std::fclose(lf);
+    return r;
+}
+static uint64_t g_uw_hud3d = 0, g_uw_wvp = 0, g_uw_wvp_falhou = 0, g_uw_centro = 0, g_uw_orto = 0;
+
+// Programa de vértice do Scaleform (o HUD e os menus do SFxT): uniforms texgen/cxmul/cxadd/vfuniforms/mvp
+static bool scaleform_vs(uint32_t prog) {
+    static std::unordered_map<uint32_t, bool> cache;
+    auto it = cache.find(prog);
+    if (it != cache.end()) return it->second;
+    bool r = false;
+    const uint32_t np = rd32(prog + 0x24);
+    for (uint32_t i = 0; i < np && !r; i++) {
+        const uint32_t p = gxp_param(prog, i);
+        if ((*ptr<uint8_t>(p + 4) & 15) != 1) continue;
+        const char *n = gstr(p + rd32(p));
+        r = !std::strcmp(n, "texgen") || !std::strcmp(n, "cxmul") || !std::strcmp(n, "cxadd") || !std::strcmp(n, "vfuniforms") ||
+            !std::strcmp(n, "mvp") || !std::strcmp(n, "vbatch");
+    }
+    return cache[prog] = r;
+}
+
+// Matriz ortográfica (o HUD da luta do SFxT): a linha w é (0, 0, 0, 1). Devolve os índices da linha x na ordem em
+// que ela está guardada.
+static bool linha_x_orto(const float *m, int idx[4]) {
+    auto e = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
+    if (e(m[12], 0) && e(m[13], 0) && e(m[14], 0) && e(m[15], 1)) { for (int c = 0; c < 4; c++) idx[c] = c; return true; }
+    if (e(m[3], 0) && e(m[7], 0) && e(m[11], 0) && e(m[15], 1)) { for (int c = 0; c < 4; c++) idx[c] = 4 * c; return true; }
+    return false;
+}
+// Largura em clip (-1..1) do desenho com a linha x dada: os vértices de IN.Position na CPU. -1 se não deu para ler.
+static float largura_clip(const gvk::Draw &d, uint32_t vprog, const float *m, const int idx[4]) {
+    if (!d.vertex_count || d.vertex_count > 8192) return -1;
+    int loc = -1, k = 0;
+    const uint32_t np = rd32(vprog + 0x24);
+    for (uint32_t i = 0; i < np; i++) {
+        const uint32_t pp = gxp_param(vprog, i);
+        if ((*ptr<uint8_t>(pp + 4) & 15) != 0) continue;
+        if (loc < 0 && !std::strcmp(gstr(pp + rd32(pp)), "IN.Position")) loc = k;
+        k++;
+    }
+    if (loc < 0) return -1;
+    const float *cpu = nullptr;
+    const uint8_t *base = nullptr;
+    uint32_t stride = 0, fmt = 9, comps = 3;
+    if (d.raw_attrs.empty()) {
+        if ((uint32_t)loc >= d.attr_count) return -1;
+        cpu = d.attrs + (size_t)loc * d.vertex_count * 4;
+    } else {
+        const gvk::VertexAttr *a = nullptr;
+        for (const auto &x : d.raw_attrs)
+            if (x.location == (uint32_t)loc) a = &x;
+        if (!a) return -1;
+        const gvk::VertexStream &st = d.raw_streams[a->stream];
+        base = st.data + a->offset, stride = st.stride, fmt = a->fmt, comps = a->comps;
+    }
+    float x0 = 1e30f, x1 = -1e30f;
+    for (uint32_t v = 0; v < d.vertex_count; v++) {
+        float q[4] = {0, 0, 0, 1};
+        for (uint32_t c = 0; c < 3 && c < (cpu ? 3u : comps); c++) q[c] = cpu ? cpu[4 * v + c] : attr_value(base + (size_t)v * stride, fmt, (int)c);
+        const float x = m[idx[0]] * q[0] + m[idx[1]] * q[1] + m[idx[2]] * q[2] + m[idx[3]];
+        if (!std::isfinite(x)) continue;
+        x0 = std::min(x0, x), x1 = std::max(x1, x);
+    }
+    return x0 <= x1 ? x1 - x0 : -1;
+}
+
+// Linha x (os 4 índices) de uma matriz mundo -> clip em perspectiva guardada em qualquer ordem: nas linhas lógicas
+// x, y, z, w, as partes xyz de z e w são paralelas (as duas vêm do eixo z da câmera) e x é mais curta que y (na
+// proporção do jogo, x = y / aspecto). Testa as linhas guardadas em m[4r..] e em m[r], m[r+4].... false se não é
+// perspectiva (orto, 2D): fica como está.
+static bool linha_x_wvp(const float *m, int idx[4]) {
+    for (int ordem = 0; ordem < 2; ordem++) {
+        float L[4][4];
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < 4; c++) L[r][c] = ordem == 0 ? m[4 * r + c] : m[r + 4 * c];
+        auto norma = [&](int r) { return std::sqrt(L[r][0] * L[r][0] + L[r][1] * L[r][1] + L[r][2] * L[r][2]); };
+        const float nz = norma(2), nw = norma(3), nx = norma(0), ny = norma(1);
+        if (!(nz > 1e-6f && nw > 1e-6f && nx > 1e-6f && ny > 1e-6f) || !std::isfinite(nz + nw + nx + ny)) continue;
+        const float cosz = std::fabs(L[2][0] * L[3][0] + L[2][1] * L[3][1] + L[2][2] * L[3][2]) / (nz * nw);
+        if (cosz < 0.999f || !(nx < ny)) continue;
+        for (int c = 0; c < 4; c++) idx[c] = ordem == 0 ? c : 4 * c;
+        return true;
+    }
+    return false;
+}
+
+static void ultrawide(gvk::Draw &d, uint32_t vprog, uint32_t vuniform, uint32_t vsize, std::vector<uint8_t> &uni_copy,
+                      std::vector<uint8_t> &pos_copy) {
+    const float W = gvk::aspect_widen();
+    if (static int diag = getenv("VITART_UI_LOG") ? 3000 : 0; diag > 0 && flash_ui(vprog)) {
+        static int conta = 0;
+        if (++conta % 7 == 0) {
+            diag--;
+            uint32_t tex = 0;
+            for (const auto &t : d.textures) tex = tex ? tex : t.target_addr;
+            if (FILE *lf = std::fopen("hud_alvos.log", "a"))
+                std::fprintf(lf, "alvo %08x %ux%u, lê alvo %08x, %u vértices, quadro %u\n", d.target_addr, d.target_w, d.target_h, tex,
+                             d.vertex_count, g_present_frame.load()),
+                    std::fclose(lf);
+        }
+    }
+    if (std::fabs(W - 1.f) < 0.002f || !alvo_de_tela_g(d.target_w, d.target_h)) return;
+    if (scaleform_vs(vprog)) { // HUD do SFxT: na faixa central, igual ao do Vita
+        d.centro_original = true;
+        g_uw_centro++;
+        return;
+    }
+    if (const pbr::VertexInfo &wv = pbr_prog(vprog).vi; wv.wvp >= 0) { // SFxT: g_mWVP_VS
+        if (!vuniform || (uint32_t)wv.wvp + 16 > vsize / 4) return;
+        int ix[4];
+        if (!linha_x_wvp(ptr<float>(vuniform) + wv.wvp, ix)) {
+            // ortográfica: o HUD da luta. Fica na largura do Vita, centrado (igual ao original); o que cobre a tela
+            // toda (fundos e passes de tela cheia) continua ocupando a largura nova
+            const float *mo = ptr<float>(vuniform) + wv.wvp;
+            if (!linha_x_orto(mo, ix)) { g_uw_wvp_falhou++; return; }
+            const float lc = largura_clip(d, vprog, mo, ix);
+            if (lc < 0 || lc >= 1.9f) { g_uw_wvp_falhou++; return; }
+            g_uw_orto++;
+        } else g_uw_wvp++;
+        uni_copy.assign(ptr<uint8_t>(vuniform), ptr<uint8_t>(vuniform) + vsize);
+        float *m = reinterpret_cast<float *>(uni_copy.data()) + wv.wvp;
+        for (int i : ix) m[i] /= W;
+        d.vert_uniforms = uni_copy.data();
+        return;
+    }
+    const int pos = ui_pos_attr(vprog);
+    if (pos >= 0) {
+        if (flash_ui(vprog)) {
+            g_hud2d.quadro(g_present_frame.load());
+            if (squeeze_hud_x(d, pos, 1.f / W, pos_copy, &g_hud2d)) g_uw_hud++;
+        }
+        return;
+    }
+    if (!vuniform || !vsize) return;
+    const pbr::VertexInfo &vi = pbr_prog(vprog).vi;
+    const uint32_t words = vsize / 4;
+    int base = -1, idx[4] = {0, 4, 8, 12};
+    auto wrow = [](const float *m, int a, int b, int c, int e) {
+        const float z = std::fabs(m[c]);
+        if (!(z > 1e-6f) || !std::isfinite(z)) return false;
+        return std::fabs(m[a]) < 1e-3f * z && std::fabs(m[b]) < 1e-3f * z && std::fabs(m[e]) < 1e-3f * z;
+    };
+    if (vi.proj >= 0 && (uint32_t)vi.proj + 16 <= words) {
+        const float *m = ptr<float>(vuniform) + vi.proj;
+        if (wrow(m, 3, 7, 11, 15)) base = vi.proj;                                       // colunas: x = 0, 4, 8, 12
+        else if (wrow(m, 12, 13, 14, 15)) base = vi.proj, idx[1] = 1, idx[2] = 2, idx[3] = 3; // linhas: x = 0..3
+    } else if (vi.view_proj >= 0 && (uint32_t)vi.view_proj + 16 <= words) {
+        base = vi.view_proj; // GoW2: mundo -> clip pronto, em colunas (o mesmo uso do enemy_hp.cpp)
+    }
+    if (static const uint32_t dq = getenv("VITART_UI_LOG_QUADRO") ? (uint32_t)atoi(getenv("VITART_UI_LOG_QUADRO")) : 0; dq && g_present_frame.load() + 2 >= dq && g_present_frame.load() <= dq + 2) {
+        std::string nomes;
+        const uint32_t np = rd32(vprog + 0x24);
+        for (uint32_t i = 0; i < np; i++) {
+            const uint32_t p = gxp_param(vprog, i);
+            nomes += std::string(" ") + gstr(p + rd32(p));
+        }
+        const float *m = ptr<float>(vuniform) + base;
+        if (FILE *lf = std::fopen("hud_proj.log", "a"))
+            std::fprintf(lf, "proj %08x %u vert prof %u/%d tf %s:%s%c", vprog, d.vertex_count, d.depth_func, (int)d.depth_write,
+                         [&] {
+                             static char b[160];
+                             b[0] = 0;
+                             if (vi.transforms >= 0 && (uint32_t)vi.transforms + 16 <= words) {
+                                 const float *t = ptr<float>(vuniform) + vi.transforms;
+                                 std::snprintf(b, sizeof b, "c(%.1f %.1f %.1f) l(%.1f %.1f %.1f)", t[12], t[13], t[14], t[3], t[7], t[11]);
+                             }
+                             return b;
+                         }(),
+                         nomes.c_str(), 10),
+                std::fclose(lf);
+    }
+    if (base < 0) return;
+    // HUD 3D preso à borda: x' = x / W + âncora * (1 - 1/W) * w (estreita em volta da borda, não do centro)
+    int anc = 0;
+    if (base == vi.proj) {
+        const int wr_c[4] = {3, 7, 11, 15}, wr_l[4] = {12, 13, 14, 15};
+        const int *wr = idx[1] == 4 ? wr_c : wr_l;
+        const int yr_c[4] = {1, 5, 9, 13}, yr_l[4] = {4, 5, 6, 7};
+        const int a = ancora_hud_3d(d, vprog, vuniform, words, vi, ptr<float>(vuniform) + base, idx, wr, idx[1] == 4 ? yr_c : yr_l);
+        if (a != 2) anc = a, g_uw_hud3d++;
+    }
+    uni_copy.assign(ptr<uint8_t>(vuniform), ptr<uint8_t>(vuniform) + vsize);
+    float *m = reinterpret_cast<float *>(uni_copy.data()) + base;
+    if (anc) {
+        const int wr_c[4] = {3, 7, 11, 15}, wr_l[4] = {12, 13, 14, 15};
+        const int *wr = idx[1] == 4 ? wr_c : wr_l;
+        for (int i = 0; i < 4; i++) m[idx[i]] = m[idx[i]] / W + (float)anc * (1.f - 1.f / W) * m[wr[i]];
+    } else {
+        for (int i : idx) m[i] /= W;
+    }
+    d.vert_uniforms = uni_copy.data();
+    g_uw_proj++;
+}
+
+static uint64_t g_two_sided_draws = 0;
+// Uniform do buffer padrão de um programa pelo nome: o índice em floats (ou -1). Guardado por programa.
+static int uniform_padrao(uint32_t prog, const char *nome) {
+    static std::mutex m;
+    static std::map<std::pair<uint32_t, std::string>, int> cache;
+    std::lock_guard<std::mutex> lk(m);
+    auto k = std::make_pair(prog, std::string(nome));
+    auto it = cache.find(k);
+    if (it != cache.end()) return it->second;
+    int r = -1;
+    const uint32_t np = rd32(prog + 0x24);
+    for (uint32_t i = 0; i < np && i < 256; i++) {
+        const uint32_t pp = gxp_param(prog, i);
+        if ((*ptr<uint8_t>(pp + 4) & 15) != 1 || (*ptr<uint8_t>(pp + 5) >> 4) != 14) continue;
+        if (!std::strcmp(gstr(pp + rd32(pp)), nome)) r = (int)rd32(pp + 12);
+    }
+    return cache[k] = r;
+}
+// Sombreado de pincel dos personagens (g_Brush_PS): VITART_BRUSH=a,b,c,d multiplica cada componente (teste) e
+// pincel_forca() (o menu) multiplica o conjunto escolhido. Cópia dos uniforms do fragmento, válida até o gvk::draw.
+// O 2º componente é a força dos traços de tinta nos vincos (medido: 4x dá o pincel da versão de PS3; no Vita ~0,16).
+float g_pincel[4] = {1, 1, 1, 1};
+std::atomic<bool> g_pincel_on{false};
+static void pincel(gvk::Draw &d, uint32_t fprog, std::vector<uint8_t> &copia) {
+    static const bool teste = [] {
+        const char *e = getenv("VITART_BRUSH");
+        if (e) std::sscanf(e, "%f,%f,%f,%f", &g_pincel[0], &g_pincel[1], &g_pincel[2], &g_pincel[3]);
+        return e != nullptr;
+    }();
+    if (!teste && g_pincel_on) g_pincel[0] = 1, g_pincel[1] = 3, g_pincel[2] = 1, g_pincel[3] = 1;
+    if ((!teste && !g_pincel_on) || !d.frag_uniforms || !d.frag_uniforms_size) return;
+    const int r = uniform_padrao(fprog, "g_Brush_PS");
+    if (r < 0 || (uint32_t)(r + 4) * 4 > d.frag_uniforms_size) return;
+    copia.assign(d.frag_uniforms, d.frag_uniforms + d.frag_uniforms_size);
+    float *v = reinterpret_cast<float *>(copia.data()) + r;
+    static int log = 0;
+    if (teste && log++ < 3) logf("vitart: g_Brush_PS = %g %g %g %g (x %g %g %g %g)", v[0], v[1], v[2], v[3], g_pincel[0], g_pincel[1], g_pincel[2], g_pincel[3]);
+    { // que shader e que texturas (a 2ª deve ser a do pincel)
+        static std::set<uint32_t> vistos;
+        if (teste && vistos.size() < 12 && vistos.insert(fprog).second) {
+            std::string tx;
+            for (const auto &t : d.textures) {
+                char b[96];
+                std::snprintf(b, sizeof b, " [%ux%u alvo %08x chave %016llx]", t.width, t.height, t.target_addr, (unsigned long long)t.key);
+                tx += b;
+            }
+            logf("vitart: pincel: programa 0x%08x spv %s, %zu texturas:%s", fprog, spv_name(fprog).c_str(), d.textures.size(), tx.c_str());
+        }
+    }
+    // VITART_BRUSH_ALTERNA=1: liga e desliga a cada 300 quadros (compara os mesmos lutadores na mesma luta)
+    static const bool alterna = getenv("VITART_BRUSH_ALTERNA") != nullptr;
+    if (!alterna || (vt::present_count() / 300) % 2 == 1)
+        for (int i = 0; i < 4; i++) v[i] *= g_pincel[i];
+    d.frag_uniforms = copia.data();
+}
+static const bool g_dbg_zalways = getenv("VITART_DBG_ZALWAYS") != nullptr;
+static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t idata, uint32_t icount, uint32_t instances = 1);
+static void vk_draw(Context &c, uint32_t prim, uint32_t itype, uint32_t idata, uint32_t icount, uint32_t instances = 1) {
+    if (c.pular && c.in_scene) return;
+    const uint64_t t0 = now_ns();
+    vk_draw_impl(c, prim, itype, idata, icount, instances);
+    g_t_draw += now_ns() - t0;
+}
+static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t idata, uint32_t icount, uint32_t instances) {
+    std::shared_ptr<VertexProgram> vp;
+    std::shared_ptr<FragmentProgram> fp;
+    {
+        const std::lock_guard<std::mutex> lock(g_gxm_mutex);
+        auto v = g_vprogs.find(c.vprog);
+        auto f = g_fprogs.find(c.fprog);
+        if (v != g_vprogs.end()) vp = v->second;
+        if (f != g_fprogs.end()) fp = f->second;
+    }
+    const uint32_t cs = c.scene.color_surface;
+    // Cena só de profundidade (mapa de sombra): o alvo é a própria superfície de profundidade, com uma cor de
+    // enfeite do tamanho do render target.
+    const uint32_t ds_only = !cs && c.scene.depth_surface && c.scene.render_target ? c.scene.depth_surface : 0;
+    static const uint32_t dbg_fp_entrada = getenv("VITART_DBG_FP") ? (uint32_t)strtoul(getenv("VITART_DBG_FP"), nullptr, 16) : 0;
+    if (dbg_fp_entrada && fp && fp->program == dbg_fp_entrada) {
+        static int n = 0;
+        if (n++ % 200 == 0) logf("dbg fp entrada: vp %d cs %08x ds %08x icount %u", vp ? 1 : 0, cs, c.scene.depth_surface, icount);
+    }
+    if (!vp || !fp || (!cs && !ds_only) || !icount) {
+        static std::atomic<bool> once_vp{false}, once_fp{false}, once_surface{false}, once_indices{false};
+        if (!vp && !once_vp.exchange(true))
+            logf("vitart: GXM descarte: vertex program ausente (handle=%08x fragment=%08x alvo=%08x)", c.vprog, c.fprog, c.scene.render_target);
+        if (!fp && !once_fp.exchange(true))
+            logf("vitart: GXM descarte: fragment program ausente (handle=%08x vertex=%08x alvo=%08x)", c.fprog, c.vprog, c.scene.render_target);
+        if (!cs && !ds_only && !once_surface.exchange(true))
+            logf("vitart: GXM descarte: cena sem superfície (RT=%08x CS=%08x DS=%08x icount=%u)", c.scene.render_target, cs, c.scene.depth_surface, icount);
+        if (!icount && !once_indices.exchange(true))
+            logf("vitart: GXM descarte: desenho sem índices (prim=%08x tipo=%08x dados=%08x)", prim, itype, idata);
+        return;
+    }
+    // VITART_DBG_PULA_VP=<hex>: não desenha o que usa este programa de vértice (bisseção de defeitos de imagem)
+    if (static const uint32_t pula = getenv("VITART_DBG_PULA_VP") ? (uint32_t)strtoul(getenv("VITART_DBG_PULA_VP"), nullptr, 16) : 0;
+        pula && vp->program == pula)
+        return;
+    const std::lock_guard<std::mutex> lock(g_vk_mutex);
+    auto vs = spv_of(vp->program), fs = spv_of(fp->program);
+    if (!vs || !fs) {
+        g_vk_skipped++;
+        if (census()) g_census["sem shader"]++;
+        return;
+    }
+    static std::unordered_map<const void*, std::map<uint32_t, vt::SpvInputClass>> vertex_input_contracts;
+    const std::map<uint32_t, vt::SpvInputClass>* shader_inputs = nullptr;
+    if (g_shader_ext == ".spv") {
+        auto it = vertex_input_contracts.find(vs->data());        if (it == vertex_input_contracts.end())
+            it = vertex_input_contracts.emplace(vs->data(), vt::spv_vertex_inputs(*vs)).first;
+        shader_inputs = &it->second;
+    }
+    const uint64_t t_idx0 = now_ns();
+    const uint32_t kind = prim >> 26; // 0 triângulos, 3 faixa, 4 leque (linhas e pontos ficam de fora)
+    // Vita3K gxmDrawElementGeneral: low 24 bits = unsigned base_vertex,
+    // high byte = actual SceGxmIndexFormat.
+    const uint32_t base_vertex = itype & 0x00FFFFFFu;
+    const uint32_t actual_index_type = itype & 0xFF000000u;
+    const uint32_t isz = (actual_index_type == 0x01000000u) ? 4 : 2;
+    // Os índices do jogo vão para a GPU como estão (16 ou 32 bits), com a topologia nativa (lista, faixa,
+    // leque); só a faixa de vértices usada é enviada e o deslocamento vira o vertexOffset do desenho.
+    if (census()) g_census["primitiva " + std::to_string(kind) + (kind == 0 || kind == 3 || kind == 4 ? "" : " (pulada)")]++;
+    if (kind != 0 && kind != 3 && kind != 4) {
+        static std::unordered_set<uint64_t> unsupported;
+        if(unsupported.size()<64&&unsupported.insert((uint64_t(kind)<<32)|vp->program).second)
+            logf("vitart: PRIMITIVE_UNSUPPORTED kind=%u vp=%s fp=%s count=%u",kind,spv_name(vp->program).c_str(),spv_name(fp->program).c_str(),icount);
+        return;
+    }
+    const uint32_t nidx = kind == 0 ? icount / 3 * 3 : icount;
+    if (nidx < 3) return;
+    uint32_t maxi = 0, mini = UINT32_MAX, restart_count = 0;
+    if(gxm_perf_fast()){
+        const auto r=isz==4?gxmperf::index_range(ptr<uint32_t>(idata),nidx,kind==3):gxmperf::index_range(ptr<uint16_t>(idata),nidx,kind==3);
+        mini=r.lo;maxi=r.hi;restart_count=r.restarts;
+    } else if (isz == 4) {
+        const uint32_t *ix = ptr<uint32_t>(idata);
+        for (uint32_t i = 0; i < nidx; i++) {
+            if (kind == 3 && ix[i] == UINT32_MAX) { ++restart_count; continue; }
+            maxi = std::max(maxi, ix[i]); mini = std::min(mini, ix[i]);
+        }
+    } else {
+        const uint16_t *ix = ptr<uint16_t>(idata);
+        for (uint32_t i = 0; i < nidx; i++) {
+            if (kind == 3 && ix[i] == UINT16_MAX) { ++restart_count; continue; }
+            maxi = std::max<uint32_t>(maxi, ix[i]); mini = std::min<uint32_t>(mini, ix[i]);
+        }
+    }
+    if (mini == UINT32_MAX) return;
+    if (restart_count) {
+        static uint32_t logged = 0;
+        if (logged++ < 12) logf("vitart: primitive restart GXM: %u marcadores em %u índices (%u bits)", restart_count, nidx, isz * 8);
+    }
+    // Reprodução direta da regra de renderer/vulkan/scene.cpp do Vita3K.
+    // O tamanho máximo inclui base_vertex; min_index só é usado para reduzir
+    // o stream quando o shader não lê o semantic INDEX e há uma única instância.
+    const uint32_t max_index_absolute = maxi + base_vertex;
+    const bool shader_uses_vertex_index = (rd32(vp->program + 0x14) & (1u << 17)) != 0;
+    const bool rebase_indices = (instances == 1 && !shader_uses_vertex_index);
+    const uint32_t base_index = rebase_indices ? mini : 0u;
+    if (max_index_absolute < base_index || max_index_absolute - base_index > (1u << 20)) return;
+    const uint32_t nv = max_index_absolute - base_index + 1u;
+    const uint32_t raw_vertex_span = nv;
+    std::vector<uint8_t> rebased_index_data;
+
+    const uint64_t t_attr0 = now_ns();
+    g_t_idx += t_attr0 - t_idx0;
+    // Atributos: location k = k-ésimo parâmetro de entrada (categoria 0), ligado pelo índice de recurso.
+    // vetores de rascunho reaproveitados entre desenhos (alocar e soltar a cada desenho pesava no perfil)
+    static thread_local std::vector<uint32_t> locs;
+    static thread_local std::vector<uint32_t> loc_locations;
+    static thread_local std::vector<std::string> loc_names;
+    static thread_local std::vector<gvk::VertexStream> raw_streams;
+    static thread_local std::vector<gvk::VertexAttr> raw_attrs;
+    static thread_local std::vector<float> attrs;
+    static thread_local std::vector<gvk::Texture> tex_tls;
+    static thread_local std::vector<std::shared_ptr<std::vector<uint8_t>>> keep;
+    locs.clear(), loc_locations.clear(), loc_names.clear(), raw_streams.clear(), raw_attrs.clear(), keep.clear();
+    const uint32_t nparams = rd32(vp->program + 0x24);
+    std::vector<std::vector<uint8_t>> realigned; // streams realinhados (realign_streams): valem até o gvk::draw
+    bool skinned_draw = false;
+    // Espelha shader::usse::get_attribute_informations() do Vita3K:
+    // location é baseado no número de componentes/alinhamento do parâmetro,
+    // não no índice do parâmetro na tabela GXP. Regformat vem de untyped_pa_regs.
+    const uint32_t vary_at = 0x2Cu + rd32(vp->program + 0x2Cu);
+    const uint64_t untyped_pa = (uint64_t)rd32(vp->program + vary_at + 8) |
+                                ((uint64_t)rd32(vp->program + vary_at + 12) << 32);
+    uint32_t allocated_attribute_components = 0;
+    for (uint32_t i = 0; i < nparams; i++) {
+        const uint32_t p = gxp_param(vp->program, i);
+        const uint8_t *pb = ptr<uint8_t>(p);
+        if ((pb[4] & 15) != 0) continue;
+        const uint32_t resource = rd32(p + 12);
+        const uint32_t components = pb[5] & 15;
+        const uint32_t array_size = std::max(1u, rd32(p + 8));
+        if (resource >= 64 || !components) continue;
+        const uint32_t location = allocated_attribute_components / 4u;
+        locs.push_back(resource);
+        loc_locations.push_back(location);
+        const char *input_name = gstr(p + rd32(p));
+        loc_names.emplace_back(input_name);
+        if (std::strstr(input_name, "matrixIndex") || std::strstr(input_name, "MatrixIndex"))
+            skinned_draw = true;
+        const uint64_t span = (uint64_t)array_size * components;
+        allocated_attribute_components += (uint32_t)(((span + 3u) / 4u) * 4u);
+        const uint32_t type = pb[4] >> 4;
+        const bool is_integer = type != 0 && type != 1 && type != 2;
+        const bool is_signed = type == 3 || type == 6 || type == 8;
+        const bool regformat = (untyped_pa & (1ull << resource)) != 0;
+        static std::unordered_set<uint32_t> attr_info_logged;
+        if (attr_info_logged.size() < 48 && attr_info_logged.insert(vp->program ^ (resource << 16)).second)
+            logf("vitart: VITA3K_ATTR_INFO vp=%08x resource=%u location=%u type=%u comps=%u array=%u integer=%u signed=%u regformat=%u", vp->program, resource, location, type, components, array_size, is_integer, is_signed, regformat);
+    }
+    // Vita3K-style vertex path: keep the guest vertex attributes and the Joint
+    // uniform palette intact. The translated USSE vertex shader performs skinning
+    // on the GPU; never bake skinned positions on the CPU here.
+    if (skinned_draw) {
+        // O tradutor USSE->SPIR-V atribui location k pela ordem dos parâmetros
+        // GXP de categoria 0 (toolchain/vitarecomp/usse/translate.py).
+        // Portanto locs[k] precisa permanecer na mesma ordem: trocar Weight e
+        // MatrixIndex aqui quebra o contrato e entrega cada atributo no location errado.
+        // Mantemos os nomes apenas para confirmar o layout real de cada programa.
+        size_t weight_at = loc_names.size(), matrix_at = loc_names.size();
+        for (size_t k = 0; k < loc_names.size(); ++k) {
+            if (loc_names[k].find("weight") != std::string::npos || loc_names[k].find("Weight") != std::string::npos)
+                weight_at = k;
+            if (loc_names[k].find("matrixIndex") != std::string::npos || loc_names[k].find("MatrixIndex") != std::string::npos)
+                matrix_at = k;
+        }
+        static std::unordered_set<uint32_t> skin_attr_logged;
+        if (weight_at < locs.size() && matrix_at < locs.size() && skin_attr_logged.insert(vp->program).second) {
+            const std::string skin_shader_hash = spv_name(vp->program);
+            logf("vitart: SKIN_ATTR_MAP vp=%08x shader=%s: GXP/SPIR-V locations preservados; Weight=%zu MatrixIndex=%zu",
+                 vp->program, skin_shader_hash.c_str(), weight_at, matrix_at);
+        }
+        static std::unordered_set<uint32_t> skin_gpu_logged;
+        if (skin_gpu_logged.insert(vp->program).second)
+            logf("vitart: SKIN_GPU_ATTRS vp=%08x: atributos GXM preservados; skinning no vertex shader USSE", vp->program);
+    }
+    // Diagnóstico de layout no código efetivamente compilado para Android.
+    {
+        static std::unordered_set<uint32_t> vistos_vp;
+        if (vistos_vp.size() < 32 && vistos_vp.insert(vp->program).second) {
+            logf("vitart: VERTEX_LAYOUT vp=%08x fp=%08x mini=%u nv=%u indices=%u isz=%u", vp->program, fp->program, mini, nv, nidx, isz);
+            const uint32_t vary_at = 0x2Cu + rd32(vp->program + 0x2Cu);
+            const uint64_t untyped_pa = (uint64_t)rd32(vp->program + vary_at + 8) |
+                                        ((uint64_t)rd32(vp->program + vary_at + 12) << 32);
+            logf("vitart: GXP_PA_FORMAT vp=%08x untyped_pa=%016llx", vp->program, (unsigned long long)untyped_pa);
+            for (uint32_t pi = 0; pi < nparams; pi++) {
+                const uint32_t pp = gxp_param(vp->program, pi);
+                const uint8_t *pb = ptr<uint8_t>(pp);
+                if ((pb[4] & 15) != 0) continue;
+                logf("vitart: VERTEX_PARAM loc=%u name=%s type=%u comps=%u resource=%u", rd32(pp + 12),
+                     gstr(pp + rd32(pp)), pb[4] >> 4, pb[5] & 15, rd32(pp + 12));
+            }
+            for (uint32_t a = 0; a < vp->attr_count; a++) {
+                const uint8_t *ad = &vp->attributes[8 * a];
+                const uint32_t st = ad[0] | (ad[1] << 8), off = ad[2] | (ad[3] << 8), fmt = ad[4], comps = ad[5], reg = ad[6] | (ad[7] << 8);
+                if (st >= 16 || !c.streams[st]) { logf("vitart: VERTEX_ATTR reg=%u stream=%u ausente", reg, st); continue; }
+                const uint32_t stride = *reinterpret_cast<const uint16_t *>(&vp->streams[4 * st]);
+                const uint8_t *sample = ptr<uint8_t>(c.streams[st] + base_index * stride + off);
+                float v[4] = {};
+                for (uint32_t ch = 0; ch < std::min(comps, 4u); ch++) v[ch] = attr_value(sample, fmt, ch);
+                logf("vitart: VERTEX_ATTR reg=%u stream=%u stride=%u off=%u fmt=%u comps=%u sample=(%.5g,%.5g,%.5g,%.5g)", reg, st, stride, off, fmt, comps, v[0], v[1], v[2], v[3]);
+                // Diagnóstico dos índices de skinning: conferir o intervalo real de ossos usado pelo draw.
+                bool is_matrix_index = false;
+                for (uint32_t pi = 0; pi < nparams; ++pi) {
+                    const uint32_t pp = gxp_param(vp->program, pi);
+                    const uint8_t *pb = ptr<uint8_t>(pp);
+                    if ((pb[4] & 15) == 0 && rd32(pp + 12) == reg &&
+                        std::strstr(gstr(pp + rd32(pp)), "matrixIndex")) { is_matrix_index = true; break; }
+                }
+                if (is_matrix_index) {
+                    uint32_t lo = 0xFFFFFFFFu, hi = 0, over59 = 0, nonzero = 0;
+                    uint32_t hist[4] = {};
+                    for (uint32_t vi = 0; vi < nv; ++vi) {
+                        const uint8_t *vpix = ptr<uint8_t>(c.streams[st] + (base_index + vi) * stride + off);
+                        for (uint32_t ch = 0; ch < std::min(comps, 4u); ++ch) {
+                            const uint32_t x = (uint32_t)attr_value(vpix, fmt, ch);
+                            lo = std::min(lo, x); hi = std::max(hi, x);
+                            if (x) ++nonzero;
+                            if (x >= 60) ++over59;
+                            if (x < 4) ++hist[x];
+                        }
+                    }
+                    logf("vitart: MATRIX_INDEX_RANGE vp=%08x reg=%u vertices=%u min=%u max=%u ge60=%u nonzero=%u hist0_3=%u,%u,%u,%u", vp->program, reg, nv, lo, hi, over59, nonzero, hist[0], hist[1], hist[2], hist[3]);
+                }
+                bool is_weight = false;
+                for (uint32_t pi = 0; pi < nparams; ++pi) {
+                    const uint32_t pp = gxp_param(vp->program, pi);
+                    const uint8_t *pb = ptr<uint8_t>(pp);
+                    if ((pb[4] & 15) != 0 || rd32(pp + 12) != reg) continue;
+                    const char *nm = gstr(pp + rd32(pp));
+                    if (std::strstr(nm, "weight") || std::strstr(nm, "Weight")) { is_weight = true; break; }
+                }
+                if (is_weight) {
+                    float min_sum = std::numeric_limits<float>::infinity(), max_sum = 0.0f, max_component = 0.0f;
+                    uint32_t zero_vertices = 0, active_vertices = 0, nonzero_components = 0;
+                    for (uint32_t vi = 0; vi < nv; ++vi) {
+                        const uint8_t *wp = ptr<uint8_t>(c.streams[st] + (base_index + vi) * stride + off);
+                        float sum = 0.0f;
+                        for (uint32_t ch = 0; ch < std::min(comps, 4u); ++ch) {
+                            const float w = attr_value(wp, fmt, ch);
+                            if (std::isfinite(w) && w > 0.000001f) { sum += w; ++nonzero_components; }
+                            if (std::isfinite(w)) max_component = std::max(max_component, w);
+                        }
+                        min_sum = std::min(min_sum, sum);
+                        max_sum = std::max(max_sum, sum);
+                        if (sum > 0.000001f) ++active_vertices; else ++zero_vertices;
+                    }
+                    static std::unordered_set<uint32_t> weight_range_logged;
+                    if (weight_range_logged.size() < 48 && weight_range_logged.insert(vp->program).second)
+                        logf("vitart: SKIN_WEIGHT_RANGE vp=%08x reg=%u vertices=%u active=%u zero=%u components_nonzero=%u sum_min=%.6g sum_max=%.6g component_max=%.6g fmt=%u", vp->program, reg, nv, active_vertices, zero_vertices, nonzero_components, min_sum, max_sum, max_component, fmt);
+                }
+            }
+        }
+    }
+    // Caminho cru: os streams vão como estão e a GPU converte (formatos nativos de vértice). Só se cada
+    // location tem atributo com formato suportado; senão, conversão para vec4 na CPU como antes.
+    {
+        // Skinning CPU exige atributos decodificados em vec4; mantém o caminho
+        // de streams crus para os desenhos comuns, mas não para personagens.
+        // Vita3K keeps skinned attributes in their original GXM streams. In particular,
+        // MatrixIndex is an integer shader input (U8_UINT), not a float vec4.
+        // Forcing character draws through the CPU float-attribute path changes the
+        // Vulkan vertex-input numeric class and makes the USSE skinning shader read
+        // invalid bone indices. Only explicit diagnostics may force CPU decoding.
+        const bool no_raw = getenv("VITART_VK_CPU_ATTRS") != nullptr;
+        bool ok = !no_raw && !locs.empty();
+        int binding_of[16];
+        uint32_t end_of[16] = {};
+        static thread_local std::vector<uint8_t> alargar;
+        alargar.clear();
+        std::fill(std::begin(binding_of), std::end(binding_of), -1);
+        for (size_t k = 0; ok && k < locs.size(); k++) {
+            bool found = false;
+            for (uint32_t a = 0; a < vp->attr_count; a++) {
+                const uint8_t *d = &vp->attributes[8 * a];
+                const uint32_t st = d[0] | (d[1] << 8), off = d[2] | (d[3] << 8), fmt = d[4], comps = d[5], reg = d[6] | (d[7] << 8);
+                if (reg != locs[k] || st >= 16 || !c.streams[st]) continue;
+                uint32_t nc = comps < 4 ? comps : 4;
+                uint32_t draw_fmt = gxm_draw_attr_format(vp->program, reg, fmt);
+                // Match Vita3K get_vertex_input_state(): the shader's GXP type and
+                // untyped_pa_regs decide whether Vulkan fetches integer or scaled data.
+                // Regformatted inputs use the shader type, not the descriptor's guest format.
+                const uint32_t vary_at_fmt = 0x2Cu + rd32(vp->program + 0x2Cu);
+                const uint64_t untyped_fmt = (uint64_t)rd32(vp->program + vary_at_fmt + 8) |
+                                             ((uint64_t)rd32(vp->program + vary_at_fmt + 12) << 32);
+                for (uint32_t pi = 0; pi < nparams; ++pi) {
+                    const uint32_t pp = gxp_param(vp->program, pi);
+                    const uint8_t *pb = ptr<uint8_t>(pp);
+                    if ((pb[4] & 15) != 0 || rd32(pp + 12) != reg) continue;
+                    const uint32_t type = pb[4] >> 4;
+                    const bool regformat = reg < 64 && ((untyped_fmt >> reg) & 1u);
+                    const bool shader_integer = type != 0 && type != 1 && type != 2;
+                    if (regformat) {
+                        const uint32_t shader_components = (uint32_t)(pb[5] & 15);
+                        nc = type == 2 ? std::min(4u, (shader_components * 10u + 7u) / 8u)
+                                       : std::min(4u, shader_components);
+                        // Vita3K maps C10/U8/S8 to U8_UINT, U16/S16/F16 to U16_UINT,
+                        // and the remaining register formats to U32_UINT.
+                        draw_fmt = (type == 2 || type == 7 || type == 8) ? 10u :
+                                   (type == 1 || type == 5 || type == 6) ? 12u : 14u;
+                    } else if (shader_integer && fmt <= 3) {
+                        draw_fmt = fmt + 10u;
+                    }
+                    if (draw_fmt != fmt) {
+                        static std::unordered_set<uint64_t> input_format_logged;
+                        const uint64_t key = ((uint64_t)vp->program << 16) | reg;
+                        if (input_format_logged.size() < 96 && input_format_logged.insert(key).second)
+                            logf("vitart: VITA3K_VERTEX_FORMAT vp=%08x reg=%u guest_fmt=%u shader_type=%u regformat=%u vk_fmt=%u comps=%u", vp->program, reg, fmt, type, regformat, draw_fmt, nc);
+                    }
+                    break;
+                }
+                if (shader_inputs) {
+                    auto it = shader_inputs->find(loc_locations[k]);
+                    if (it != shader_inputs->end()) {
+                        const auto corrected = vt::spv_guest_vertex_format(it->second, fmt, draw_fmt);
+                        if (corrected != draw_fmt) {
+                            static std::unordered_set<uint64_t> reported;
+                            if (reported.insert((uint64_t(vp->program)<<32)|loc_locations[k]).second)
+                                logf("vitart: SPV_INPUT_CONTRACT vp=%08x location=%u guest=%u incompatible=%u corrected=%u", vp->program, loc_locations[k], fmt, draw_fmt, corrected);
+                            draw_fmt = corrected;
+                            nc = std::min(4u, comps);
+                        }
+                    }
+                }
+                if (draw_fmt != fmt) {
+                    static std::atomic<uint32_t> normalized_matrix_index{0};
+                    if (normalized_matrix_index.fetch_add(1) < 4)
+                        logf("vitart: MATRIX_INDEX_FORMAT vp=%08x reg=%u gxp=U8 -> U8N (shader reconstrói índices com clamp*65535)", vp->program, reg);
+                }
+                uint8_t alarga = 0;
+                static const bool forca3 = getenv("VITART_VK_FORCE_EXPAND3") != nullptr; // teste do alargar numa GPU que lê 3
+                // A/B compatibility for drivers that advertise scaled formats
+                // but may mishandle them. Convert only numeric float inputs.
+                const bool scaled_compat=getenv("VITART_SCALED_VERTEX_COMPAT") && *getenv("VITART_SCALED_VERTEX_COMPAT")=='1' && draw_fmt<=3;
+                if (scaled_compat || !gvk::vertex_format_ok(draw_fmt, nc) || (forca3 && nc == 3 && draw_fmt != 9)) {
+                    static const bool sem_alargar = getenv("VITART_VK_NO_EXPAND3") != nullptr;
+                    if (sem_alargar) break;
+                    if (!scaled_compat && nc == 3 && gvk::vertex_format_ok(draw_fmt, 4)) alarga = 1;
+                    else if(vt::narrow_vertex_integer(draw_fmt) && gvk::vertex_format_ok(vt::wide_vertex_integer(draw_fmt),nc))
+                        alarga=uint8_t(0x20|draw_fmt); // vai como 4, o quarto = 1 (realign_streams)
+                    else if (draw_fmt < 9 && gvk::vertex_format_ok(9, nc))
+                        // formato que a GPU não lê como vértice (os USCALED/SSCALED, opcionais no Vulkan, não existem no
+                        // driver da Qualcomm): só este atributo vira float, o resto do desenho segue cru
+                        alarga = (uint8_t)(0x10 | draw_fmt);
+                    else break;
+                    static uint32_t visto = 0; // um aviso por formato: o log diz o que esta GPU não tem
+                    const uint32_t bit = 1u << (fmt * 4 + nc - 1 > 31 ? 31 : fmt * 4 + nc - 1);
+                    if (!(visto & bit)) {
+                        visto |= bit;
+                        logf("vitart: formato de vértice %u x%u sem suporte na GPU: %s", fmt, nc,
+                             alarga == 1 ? "vai com 4 componentes" : (alarga & 0x20) ? "inteiro ampliado para 32 bits" : "este atributo vira float (o resto segue cru)");
+                    }
+                }
+                if (binding_of[st] < 0) {
+                    binding_of[st] = (int)raw_streams.size();
+                    gvk::VertexStream vs_;
+                    vs_.stride = *reinterpret_cast<const uint16_t *>(&vp->streams[4 * st]);
+                    const uint16_t index_source = *reinterpret_cast<const uint16_t *>(&vp->streams[4 * st + 2]);
+                    vs_.per_instance = (index_source == 2 || index_source == 3);
+                    // Não deslocar o stream sem rebater os índices: isso fazia o
+                    // vertex shader buscar além da malha e formar a faixa diagonal.
+                    const uint32_t stream_base = (!vs_.per_instance) ? base_index : 0u;
+                    vs_.data = ptr<uint8_t>(c.streams[st] + (size_t)stream_base * vs_.stride);
+                    raw_streams.push_back(vs_);
+                }
+                end_of[st] = std::max(end_of[st], off + attr_size(draw_fmt) * (alarga == 1 ? 3 : nc));
+                gvk::VertexAttr va;
+                va.location = loc_locations[k], va.stream = (uint32_t)binding_of[st], va.offset = off;
+                va.fmt = alarga & 0x20 ? vt::wide_vertex_integer(draw_fmt) : alarga & 0x10 ? 9u : draw_fmt;
+                va.comps = alarga == 1 ? 4 : nc;
+                raw_attrs.push_back(va);
+                alargar.push_back(alarga);
+                found = true;
+                break;
+            }
+            ok = found;
+        }
+        if (ok) {
+            for (uint32_t st = 0; st < 16; st++)
+                if (binding_of[st] >= 0) {
+                    gvk::VertexStream &vs_ = raw_streams[binding_of[st]];
+                    vs_.size = (raw_streams[binding_of[st]].per_instance ? (instances - 1) : (raw_vertex_span - 1)) * vs_.stride + end_of[st];
+                }
+            realign_streams(raw_streams, raw_attrs, raw_vertex_span, realigned, &alargar, instances);
+            static bool avisou = false;
+            if (!avisou && std::find(alargar.begin(), alargar.end(), (uint8_t)1) != alargar.end()) {
+                avisou = true;
+                logf("vitart: atributos de 3 componentes sem suporte na GPU vão com 4 (sem a conversão em float na CPU)");
+            }
+        } else {
+            raw_streams.clear(), raw_attrs.clear();
+        }
+    }
+    attrs.assign(raw_attrs.empty() ? locs.size() * nv * 4 : 0, 0.0f);
+    for (size_t k = 0; raw_attrs.empty() && k < locs.size(); k++)
+        for (uint32_t a = 0; a < vp->attr_count; a++) {
+            const uint8_t *d = &vp->attributes[8 * a];
+            const uint32_t st = d[0] | (d[1] << 8), off = d[2] | (d[3] << 8), fmt = d[4], comps = d[5], reg = d[6] | (d[7] << 8);
+            if (reg != locs[k] || st >= 16 || !c.streams[st]) continue;
+            const uint32_t draw_fmt = gxm_draw_attr_format(vp->program, reg, fmt);
+            const uint32_t stride = *reinterpret_cast<const uint16_t *>(&vp->streams[4 * st]);
+            const uint16_t index_source = *reinterpret_cast<const uint16_t *>(&vp->streams[4 * st + 2]);
+            const bool per_instance = index_source >= 2;
+            const uint8_t *base = ptr<uint8_t>(c.streams[st] + (per_instance ? 0 : base_index * stride) + off);
+            const uint32_t vertex_step = per_instance ? 0 : stride;
+            float *dst = &attrs[k * nv * 4];
+            const uint32_t nc = comps < 4 ? comps : 4;
+            // o que falta do vec4 sai (0, 0, 0, 1), como o Vulkan faz no caminho cru (a AMD e o D3D11 passam por
+            // aqui com os formatos de 3 componentes de 8/16 bits, e w = 0 jogava a posição para o infinito)
+            if (nc < 4)
+                for (uint32_t v = 0; v < nv; v++) dst[4 * v + 3] = 1.0f;
+            if (draw_fmt == 9) { // float: cópia direta
+                for (uint32_t v = 0; v < nv; v++) std::memcpy(dst + 4 * v, base + (size_t)v * vertex_step, 4 * nc);
+            } else {
+                for (uint32_t v = 0; v < nv; v++)
+                    for (uint32_t ch = 0; ch < nc; ch++) dst[4 * v + ch] = attr_value(base + (size_t)v * vertex_step, draw_fmt, ch);
+            }
+            break;
+        }
+
+    static uint32_t crowd_atlas_addr=0;
+    static unsigned crowd_atlas_draws=0;
+    const bool crowd_trace=getenv("VITART_HEADLESS")&&getenv("VITART_CROWD_ATLAS_TRACE");
+    const bool crowd_producer=crowd_trace&&instances==64&&spv_name(vp->program)=="cf27a5c9ab4fabd9";
+    const uint64_t t_tex0 = now_ns();
+    g_t_attr += t_tex0 - t_attr0;
+    gvk::Draw d;
+    d.textures.swap(tex_tls), d.textures.clear();
+    d.prim = kind;
+    {
+        auto cm = g_cube_mask.find(fp->program);
+        d.fs_cube_mask = cm != g_cube_mask.end() ? cm->second : 0;
+    }
+    // The Android Vulkan viewport may reverse polygon facing relative to GXM.
+    // Character meshes were reaching the GPU with valid skin inputs but could be
+    // entirely removed by the inherited back-face culling state. Keep this fix
+    // scoped to skinned character draws; preserve the guest state for everything else.
+    d.cull = skinned_draw ? 0u : c.cull;
+    if (skinned_draw) {
+        static std::unordered_set<uint32_t> skin_state_logged;
+        if (skin_state_logged.insert(vp->program).second)
+            logf("vitart: SKIN_RASTER_PROBE vp=%08x vertices=%u indices=%u cull_original=%u cull_applied=%u depth_original=%u depth_write_original=%u topology=%u",
+                 vp->program, nv, nidx, c.cull, d.cull, (c.depth_func >> 22) & 7, c.depth_write == 0, kind);
+    }
+    d.has_blend = fp->blend.size() == 4;
+    d.blend = d.has_blend ? *reinterpret_cast<const uint32_t *>(fp->blend.data()) : 0;
+    d.depth_func = (c.depth_func >> 22) & 7;
+    d.depth_write = c.depth_write == 0;
+    d.depth_bias_factor=c.depth_bias_factor; d.depth_bias_units=c.depth_bias_units;
+    if (static const uint32_t dbg_fp = getenv("VITART_DBG_ZALWAYS") ? (uint32_t)strtoul(getenv("VITART_DBG_ZALWAYS"), nullptr, 16) : 0;
+        dbg_fp && fp->program == dbg_fp)
+        d.depth_func = getenv("VITART_DBG_ZFUNC") ? (uint32_t)atoi(getenv("VITART_DBG_ZFUNC")) : 7;
+    std::memcpy(d.vps, c.viewport_s, sizeof d.vps);
+    d.region_clip=c.region_clip;
+    if (cs) d.target_w = rd32(cs + 8), d.target_h = rd32(cs + 12), d.target_addr = rd32(cs + 20);
+    else
+        d.target_w = *ptr<uint16_t>(c.scene.render_target + 4), d.target_h = *ptr<uint16_t>(c.scene.render_target + 6),
+        d.target_addr = rd32(ds_only + 8);
+    // Alguns títulos deixam o viewport GXM implícito e nunca chamam SetViewport.
+    // Não enviar um VkViewport 0x0: usar o viewport padrão do GXM, centrado no alvo.
+    bool viewport_vazio = true;
+    for (float v : d.vps) if (v != 0) { viewport_vazio = false; break; }
+    if (viewport_vazio && d.target_w && d.target_h) {
+        const float w = (float)d.target_w, h = (float)d.target_h;
+        const float padrao[6] = {w * 0.5f, w * 0.5f, h * 0.5f, -h * 0.5f, 0.5f, 0.5f};
+        std::memcpy(d.vps, padrao, sizeof padrao);
+        static std::atomic<uint32_t> vp_fallbacks{0};
+        if (vp_fallbacks.fetch_add(1) < 8)
+            logf("vitart: viewport GXM ausente; aplicado padrão %ux%u", d.target_w, d.target_h);
+    }
+    d.depth_addr = c.scene.depth_surface ? rd32(c.scene.depth_surface + 8) : 0;
+    static const bool vplog = getenv("VITART_VPLOG") != nullptr;
+    if (vplog && d.depth_func != 7) {
+        static uint32_t last = 0;
+        if (g_present_frame.load() - last >= 300) {
+            last = g_present_frame.load();
+            logf("vitart: viewport z: desl %.4f escala %.4f, função %u escrita %d, alvo 0x%08x, prof 0x%08x", d.vps[4], d.vps[5],
+                 d.depth_func, (int)d.depth_write, d.target_addr, d.depth_addr);
+        }
+    }
+    // Stencil só existe se a superfície tem o plano S8 (formato com S8 ou ponteiro de stencil).
+    if (c.scene.depth_surface) {
+        const uint32_t fmt = rd32(c.scene.depth_surface);
+        d.stencil = fmt == 0x00022000u || fmt == 0x00066000u || fmt == 0x000EE000u || fmt == 0x01266000u ||
+                    rd32(c.scene.depth_surface + 12) != 0;
+    }
+    d.front = c.stencil_front;
+    d.back = c.two_sided ? c.stencil_back : c.stencil_front;
+    d.vertex_count = nv;
+    d.instance_count = std::max(1u, instances);
+    d.attr_count = loc_locations.empty() ? (uint32_t)locs.size() : (loc_locations.back() + 1u);
+    d.attrs = attrs.data();
+    d.raw_streams.swap(raw_streams);
+    d.raw_attrs.swap(raw_attrs);
+    d.index_data = ptr<void>(idata);
+    d.index_size = isz;
+    if (rebase_indices && mini != 0) {
+        // Rebase dos índices no mesmo padrão do Vita3K; restart fica intacto.
+        rebased_index_data.resize((size_t)nidx * isz);
+        if (isz == 2) {
+            const uint16_t *src = ptr<uint16_t>(idata);
+            uint16_t *dst = reinterpret_cast<uint16_t *>(rebased_index_data.data());
+            for (uint32_t i = 0; i < nidx; ++i)
+                dst[i] = (kind == 3 && src[i] == UINT16_MAX) ? UINT16_MAX : (uint16_t)(src[i] - mini);
+        } else {
+            const uint32_t *src = ptr<uint32_t>(idata);
+            uint32_t *dst = reinterpret_cast<uint32_t *>(rebased_index_data.data());
+            for (uint32_t i = 0; i < nidx; ++i)
+                dst[i] = (kind == 3 && src[i] == UINT32_MAX) ? UINT32_MAX : src[i] - mini;
+        }
+        d.index_data = rebased_index_data.data();
+    }
+    // Como no Vita3K, o índice rebased aponta para o stream iniciado em base_index;
+    // base_vertex continua sendo aplicado pelo vertexOffset do vkCmdDrawIndexed.
+    d.vertex_offset = (int32_t)base_vertex;
+    d.topology = kind == 3 ? 1 : kind == 4 ? 2 : 0;
+    d.index_count = nidx;
+    const uint32_t vsize = rd32(vp->program + 0x64) * 4, fsize = rd32(fp->program + 0x64) * 4;
+    if (c.vuniform && vsize) d.vert_uniforms = ptr<uint8_t>(c.vuniform), d.vert_uniforms_size = vsize;
+    if (c.funiform && fsize) d.frag_uniforms = ptr<uint8_t>(c.funiform), d.frag_uniforms_size = fsize;
+    d.vs = vs->data(), d.vs_size = (uint32_t)vs->size() * 4;
+    d.fs = fs->data(), d.fs_size = (uint32_t)fs->size() * 4;
+    const PbrProgInfo &pinfo_f = pbr_prog(fp->program);
+    bool font_draw = false;    // amostra o atlas da fonte: é texto da interface
+    int diffuse_idx = -1;      // posição da textura difusa em d.textures (só textura comum, não alvo)
+    uint64_t diffuse_key = 0;  // material PBR dela
+    // Só os slots que algum dos dois shaders amostra: o jogo deixa texturas velhas ligadas (até o alvo em que
+    // desenha), e decodificar/conferir/copiar essas custava cópias de alvo inteiras por quadro.
+    uint32_t usados = 0xFFFFFFFFu;
+    if (static const bool todas = getenv("VITART_VK_TODAS_TEXTURAS") != nullptr; !todas) {
+        auto uf = g_used_mask.find(fp->program), uv = g_used_mask.find(vp->program);
+        if (uf != g_used_mask.end() && uv != g_used_mask.end()) usados = uf->second | uv->second;
+    }
+    for (uint32_t i = 0; i < 16; i++) {
+        if (!c.textures[i] || !(usados >> i & 1)) continue;
+        std::array<uint32_t, 4> w;
+        std::memcpy(w.data(), ptr<uint32_t>(c.textures[i]), 16);
+        const gxmtex::Info info = gxmtex::describe(w.data());
+        if (census()) g_census["textura tipo " + std::to_string(info.type) + " base " + std::to_string(info.base >> 24)]++;
+        gvk::Texture t;
+        t.binding = i;
+        // Palavra 0: endereçamento v em 3..5, u em 6..8, filtro de minificação em 10..11, de magnificação em 12..13.
+        t.addr_v = (uint8_t)((w[0] >> 3) & 7), t.addr_u = (uint8_t)((w[0] >> 6) & 7);
+        t.min = (uint8_t)((w[0] >> 10) & 3), t.mag = (uint8_t)((w[0] >> 12) & 3);
+        // mip_filter no bit 9, número de níveis em 17..20, lod bias em 21..26.
+        t.mip_filter = (uint8_t)((w[0] >> 9) & 1), t.mip_count = (uint8_t)((w[0] >> 17) & 15);
+        t.lod_bias = (uint8_t)((w[0] >> 21) & 63);
+        t.width = info.width, t.height = info.height;
+        if(crowd_trace&&crowd_atlas_addr&&info.data>=crowd_atlas_addr&&uint64_t(info.data)<uint64_t(crowd_atlas_addr)+2048*1024*4){
+            static std::unordered_set<uint64_t> consumers;
+            uint64_t key=(uint64_t(fp->program)<<32)|info.data;
+            if(consumers.size()<60&&consumers.insert(key).second)
+                logf("vitart: CROWD_ATLAS_CONSUMER vp=%s fp=%s binding=%u data=%08x atlas=%08x target_match=%d size=%ux%u format=%08x type=%x",spv_name(vp->program).c_str(),spv_name(fp->program).c_str(),i,info.data,crowd_atlas_addr,gvk::is_target(info.data),info.width,info.height,info.base,info.type);
+        }
+        if (gvk::is_target(info.data)) {
+            t.target_addr = info.data;
+            if (census()) g_census["  -> alvo de cor (base " + std::to_string(info.base >> 24) + " tipo " + std::to_string(info.type) + ")"]++;
+        } else if (gvk::is_depth(info.data)) {
+            t.target_addr = info.data, t.depth = true;
+            if (census()) g_census["  -> profundidade (base " + std::to_string(info.base >> 24) + " tipo " + std::to_string(info.type) + ")"]++;
+        } else {
+            if (census() && (info.base == 0x15000000u || info.base == 0x13000000u || info.base == 0x12000000u)) {
+                char b[96];
+                std::snprintf(b, sizeof b, "  -> base %u na memória %08x %ux%u", info.base >> 24, info.data, info.width, info.height);
+                g_census[b]++;
+            }
+            TexEntry &e = g_texcache[w];
+            const uint32_t frame = g_present_frame.load();
+            if (e.checked != frame) {
+                e.checked = frame;
+                const bool cubo = gxmtex::is_cube(info);
+                const uint32_t niveis = (uint32_t)((w[0] >> 17) & 15) + 1;
+                size_t n = cubo ? gxmtex::cube_size(info, niveis) : gxmtex::data_size(info);
+                if (n) {
+                    // descritor com lixo (o SFxT deixa alguns): dados fora da memória mapeada = textura vazia,
+                    // em vez de ler endereço que não existe
+                    uint32_t rs = 0, rsz = 0;
+                    if (!region_of(info.data, &rs, &rsz, nullptr) || (uint64_t)info.data + n > (uint64_t)rs + rsz) n = 0;
+                    if ((info.base == 0x95000000u || info.base == 0x94000000u) &&
+                        (!region_of(info.palette, &rs, &rsz, nullptr) || (uint64_t)info.palette + 1024 > (uint64_t)rs + rsz))
+                        n = 0;
+                }
+                if (!gxmtex::known(info.base)) {
+                    static std::set<uint32_t> avisados;
+                    static std::mutex am;
+                    const std::lock_guard<std::mutex> l(am);
+                    if (avisados.insert(info.base | info.type).second)
+                        logf("vitart: textura em formato não suportado 0x%08x (tipo %u, %ux%u, swizzle %u): sai branca",
+                             info.base, info.type, info.width, info.height, info.swizzle);
+                }
+                const uint8_t *pal = n && (info.base == 0x95000000u || info.base == 0x94000000u) ? ptr<uint8_t>(info.palette) : nullptr;
+                // amostras a cada quadro; todos os bytes a cada 16 quadros (fase pelo endereço: não caem juntas)
+                const uint64_t t_h0 = now_ns();
+                const uint64_t q = n ? quick_hash(w.data(), ptr<uint8_t>(info.data), n, pal) : 0;
+                // a textura que não muda (4 conferências completas iguais seguidas, quase todas as de uma fase) é
+                // conferida inteira a cada 64 quadros: as amostras de todo quadro ainda pegam uma troca (q != qhash)
+                const uint32_t passo = e.calma >= 4 ? 63 : 15;
+                bool full = !e.px || q != e.qhash || ((frame + (info.data >> 8)) & passo) == 0;
+                // Textura que muda no lugar (já trocou, ou é um atlas de 8 bits de 64 KB a 4 MB, como o das letras): as
+                // amostras não pegam uma letra nova (64 trechos num atlas de 1 MB) e a conferência completa vinha só a
+                // cada 16-64 quadros: o texto ia se formando aos poucos. Aqui, comparação com a cópia em todo quadro
+                // (memcmp de 1 MB ~ 0,05 ms; o hash completo só quando muda).
+                if (n && n <= (4u << 20) && e.px && !cubo && (e.trocas >= 1 || (info.base == 0x00000000u && n >= 65536))) {
+                    const uint8_t *g = ptr<uint8_t>(info.data);
+                    if (e.copia.size() != n || std::memcmp(e.copia.data(), g, n) != 0) {
+                        if (e.copia.size() == n) full = true; // mudou de verdade (a 1ª cópia só começa a vigiar)
+                        e.copia.assign(g, g + n);
+                    }
+                } else if (!e.copia.empty()) {
+                    std::vector<uint8_t>().swap(e.copia);
+                }
+                uint64_t h = e.hash;
+                if (full) {
+                    h = content_hash(reinterpret_cast<const uint8_t *>(w.data()), 16, 1469598103934665603ull);
+                    if (n) h = content_hash(ptr<uint8_t>(info.data), n, h);
+                    if (pal) h = content_hash(pal, 1024, h);
+                    if (e.px) e.calma = h == e.hash ? (uint8_t)std::min(255, e.calma + 1) : 0;
+                }
+                e.qhash = q;
+                const uint64_t t_h1 = now_ns();
+                g_t_hash += t_h1 - t_h0;
+                const int mode = input_icon_mode();
+                if (e.px && (h != e.hash || (e.kbm_alt && e.icon_mode != mode))) {
+                    std::lock_guard<std::mutex> lk(g_redec_m);
+                    Redec &r = g_redec[info.data];
+                    r.vezes++, r.base = info.base, r.w = info.width, r.h = info.height, r.n = (uint32_t)n;
+                    r.mudou += h != e.hash, r.icone += e.kbm_alt && e.icon_mode != mode;
+                }
+                if (!e.px || h != e.hash || (e.kbm_alt && e.icon_mode != mode)) {
+                    auto px = std::make_shared<std::vector<uint8_t>>();
+                    const bool ok = n && (cubo ? gxmtex::decode_cube(ptr<uint8_t>(0), info, niveis, *px)
+                                               : gxmtex::decode(ptr<uint8_t>(0), info, *px));
+                    e.cube = cubo && ok;
+                    e.rw = e.rh = 0, e.tp_key = 0, e.kbm_used = false, e.icon_mode = mode;
+                    if (ok) texdump(info, n, *px);
+                    if (static const bool tl = getenv("VITART_TEXLOG") != nullptr; tl) { // diagnóstico: cada textura decodificada
+                        static std::set<uint64_t> seen;
+                        const uint32_t wh[2] = {info.width, info.height};
+                        uint64_t key = fnv64(ptr<uint8_t>(info.data), std::min<size_t>(4096, n), fnv64(reinterpret_cast<const uint8_t *>(wh), 8));
+                        if (info.base == 0x95000000u && info.palette) key = fnv64(ptr<uint8_t>(info.palette), 1024, key);
+                        if (seen.insert(key).second)
+                            logf("vitart: textura %016llx %ux%u base 0x%08x tipo %u swizzle %u ok %d n %zu", (unsigned long long)key,
+                                 info.width, info.height, info.base, info.type, info.swizzle, (int)ok, n);
+                    }
+                    const uint64_t kk0 = ok ? texkbm_key(info, n, kPs5Salt) : 0, kk1 = ok ? texkbm_key(info, n, kKbmSalt) : 0,
+                                   kk2 = ok ? texkbm_key(info, n, kXboxSalt) : 0, kk3 = ok ? texkbm_key(info, n, kSwitchSalt) : 0;
+                    const uint64_t kk = mode == 1 ? kk1 : mode == 2 ? kk2 : mode == 3 ? kk3 : kk0;
+                    e.kbm_alt = kk0 || kk1 || kk2 || kk3;
+                    if (ok) {
+                        const uint32_t wh[2] = {info.width, info.height};
+                        uint64_t fk = fnv64(ptr<uint8_t>(info.data), std::min<size_t>(4096, n), fnv64(reinterpret_cast<const uint8_t *>(wh), 8));
+                        if (info.base == 0x95000000u && info.palette) fk = fnv64(ptr<uint8_t>(info.palette), 1024, fk);
+                        e.font = fk == kFontKey;
+                    }
+                    if (kk) texpack_start(kk, info.width, info.height), e.tp_key = kk; // ícones de teclado/mouse ou de Xbox
+                    else if (ok)
+                        if (const uint64_t k = texpack_key(info, n, w.data())) texpack_start(k, info.width, info.height), e.tp_key = k; // HD em segundo plano
+                    e.mat_key = ok ? pbr::key_for(ptr<uint8_t>(info.data), n, info.width, info.height,
+                                                  info.base == 0x95000000u && info.palette ? ptr<uint8_t>(info.palette) : nullptr)
+                                   : 0;
+                    if (!ok) {
+                        px.reset();
+                        if (census()) {
+                            char k[64];
+                            std::snprintf(k, sizeof k, "textura sem decodificador: base 0x%08x tipo %u", info.base, info.type);
+                            g_census[k]++;
+                        }
+                    }
+                    if (e.px && h != e.hash && e.trocas < 255) e.trocas++;
+                    e.px = px;
+                    e.hash = h;
+                    g_t_dec += now_ns() - t_h1, g_n_dec++;
+                }
+            }
+            if (e.tp_key && e.px) {
+                uint32_t rw = 0, rh = 0;
+                bool finished = false;
+                if (auto hd = texpack_take(e.tp_key, info, *e.px, rw, rh, finished))
+                    e.px = hd, e.rw = rw, e.rh = rh, e.kbm_used = g_texkbm.count(e.tp_key) != 0;
+                if (finished) e.tp_key = 0;
+            }
+            if (!e.px) continue;
+            if ((int)i == pinfo_f.diffuse) diffuse_idx = (int)d.textures.size(), diffuse_key = e.mat_key;
+            font_draw |= e.font;
+            keep.push_back(e.px);
+            t.rgba = e.px->data();
+            t.cube = e.cube;
+            t.key = (e.kbm_used ? e.hash ^ (e.icon_mode == 3 ? kSwitchSalt : e.icon_mode == 2 ? kXboxSalt : e.icon_mode == 1 ? kKbmSalt : kPs5Salt) : e.rw ? e.hash ^ 0x9E3779B97F4A7C15ull : e.hash) | 1; // HD do pack é outra textura na GPU
+            // a partir da 2ª troca de conteúdo, a imagem da GPU é reaproveitada (só a textura original: HD e ícones têm
+            // chave própria). Sem isso o vídeo criava uma imagem nova por quadro, que só saía 128 quadros depois.
+            if (e.trocas >= 2 && !e.rw && !e.kbm_used)
+                t.slot = ((uint64_t)info.data << 32 | (uint64_t)(info.width & 0xFFFF) << 16 | (info.height & 0xFFFF)) | 1;
+            if (e.rw) {
+                // HD do pack: tamanho do PNG e cadeia de mipmaps completa (sem cintilar de longe).
+                t.width = e.rw, t.height = e.rh;
+                uint32_t levels = 0;
+                while ((std::max(e.rw, e.rh) >> (levels + 1)) > 0) levels++;
+                t.mip_count = (uint8_t)std::min<uint32_t>(levels, 15), t.mip_filter = 1;
+            }
+        }
+        d.textures.push_back(t);
+    }
+    if (c.vuniform) { // a última projeção de perspectiva, pro jogo projetar coisas na tela (last_projection)
+        static const bool tf_diag = getenv("VITART_ENEMYLOG") != nullptr; // só no diagnóstico: custa por desenho
+        if (const int ti = pbr_prog(vp->program).vi.transforms; tf_diag && ti >= 0 && (uint32_t)ti + 16 <= vsize / 4) {
+            // g_Transforms[0] de cada desenho, contados por quadro (o mais repetido tende a ser a vista)
+            std::lock_guard<std::mutex> lk(g_proj_lock);
+            const uint32_t fr = g_present_frame.load();
+            if (fr != g_tf_frame) g_tf_last.swap(g_tf_cur), g_tf_cur.clear(), g_tf_frame = fr;
+            std::array<float, 16> m;
+            std::memcpy(m.data(), ptr<float>(c.vuniform) + ti, sizeof(float) * 16);
+            bool seen = false;
+            for (auto &e : g_tf_cur)
+                if (e.first == m) e.second++, seen = true;
+            if (!seen && g_tf_cur.size() < 256) g_tf_cur.push_back({m, 1});
+        }
+        const int vpi = pbr_prog(vp->program).vi.view_proj;
+        if (vpi >= 0 && (uint32_t)vpi + 16 <= vsize / 4) { // mundo -> clip pronto (g_ViewProjection)
+            std::lock_guard<std::mutex> lk(g_proj_lock);
+            std::memcpy(g_last_vp, ptr<float>(c.vuniform) + vpi, sizeof g_last_vp);
+            g_vp_frame = g_present_frame.load();
+        }
+        float cm[16];
+        if (pbr::projection(pbr_prog(vp->program).vi, ptr<float>(c.vuniform), vsize / 4, cm)) {
+            std::lock_guard<std::mutex> lk(g_proj_lock);
+            std::memcpy(g_last_proj, cm, sizeof cm);
+            g_proj_ok = true;
+        }
+    }
+    if (c.vuniform && pbr::config().post) {
+        d.view_inv_ok = pbr::inv_projection(pbr_prog(vp->program).vi, ptr<float>(c.vuniform), vsize / 4, d.view_inv);
+        if (static const bool dg = getenv("VITART_POST_DIAG") != nullptr; dg) { // por que o pós não roda
+            static uint64_t n = 0, com_wvp = 0, ok = 0, prof = 0;
+            n++;
+            if (pbr_prog(vp->program).vi.wvp >= 0) com_wvp++;
+            if (d.view_inv_ok) ok++;
+            if (d.view_inv_ok && (d.depth_func != 7 || d.depth_write)) prof++;
+            if (n % 20000 == 0)
+                logf("vitart: pós diag: %llu desenhos, %llu com WVP, %llu com projeção, %llu deles 3D", (unsigned long long)n,
+                     (unsigned long long)com_wvp, (unsigned long long)ok, (unsigned long long)prof);
+        }
+    }
+    // PBR: troca o fragmento pela variante PBR quando a textura difusa tem material, o vértice tem
+    // projeção em perspectiva e a superfície é opaca.
+    if (diffuse_idx >= 0 && c.vuniform && pbr::enabled() && !g_pbr_ab_off) {
+        const uint32_t frame = g_present_frame.load();
+        std::shared_ptr<const pbr::Material> mat = pbr::material(diffuse_key, frame);
+        if (!mat && pbr::config().all_surfaces) mat = pbr::neutral();
+        std::shared_ptr<std::vector<uint32_t>> pfs;
+        bool use = false;
+        if (!mat) g_pbr_why[0]++;
+        else if (!pbr_blend_ok(d)) g_pbr_why[1]++, g_pbr_blends[d.blend]++;
+        else if (!(pfs = spv_pbr_of(fp->program))) g_pbr_why[2]++;
+        else if (!pbr::params(pbr_prog(vp->program).vi, ptr<float>(c.vuniform), vsize / 4, frame, d.pbr_params)) g_pbr_why[3]++;
+        else use = true;
+        if (use) {
+            d.pbr = true;
+            d.fs = pfs->data(), d.fs_size = (uint32_t)pfs->size() * 4;
+            const gvk::Texture &dt = d.textures[diffuse_idx];
+            for (int k = 0; k < 2; k++) {
+                gvk::Texture &m = d.pbr_maps[k];
+                const auto &px = k ? mat->orm : mat->normal;
+                m = dt; // mesma amostragem (endereçamento e filtro) da difusa
+                m.target_addr = 0, m.depth = false;
+                m.width = k ? mat->ow : mat->nw, m.height = k ? mat->oh : mat->nh;
+                m.rgba = px->data();
+                m.key = ((mat->key ^ (k ? 0x4F524D0000000000ull : 0x4E524D0000000000ull)) * 0x9E3779B97F4A7C15ull) | 1;
+                m.mip_count = 1, m.mip_filter = 1, m.lod_bias = 31;
+                keep.push_back(px);
+            }
+            g_pbr_draws++;
+        }
+    }
+    std::vector<uint8_t> text_copy; // stream da posição com o texto já estreitado (vale até o gvk::draw)
+    if (font_draw) squeeze_text(d, vp->program, text_copy);
+    std::vector<uint8_t> uw_uniforms; // ultrawide: uniforms com a projeção mais larga (vale até o gvk::draw)
+    std::vector<uint8_t> pincel_uniforms; // sombreado de pincel (teste)
+    std::vector<uint8_t> local_vuniforms, local_funiforms;
+    static thread_local std::vector<uint8_t> scratch_vuniforms,scratch_funiforms;
+    const bool fast=gxm_perf_fast();
+    auto& packed_vuniforms=fast?scratch_vuniforms:local_vuniforms;
+    auto& packed_funiforms=fast?scratch_funiforms:local_funiforms;
+    packed_vuniforms.clear();packed_funiforms.clear();
+    const uint64_t t_p0 = now_ns();
+    pincel(d, fp->program, pincel_uniforms);
+    const uint64_t t_p1 = now_ns();
+    ultrawide(d, vp->program, c.vuniform, c.vuniform ? vsize : 0, uw_uniforms, text_copy);
+    // VLDST precisa enxergar os buffers explícitos (slots 0..13), não apenas o default.
+    // A declaração GXP de Joint pode ser menor que a faixa lida dinamicamente pelo shader.
+    uint32_t joint_rows = 0;
+    if (skinned_draw) {
+        // Diagnóstico fiel dos bytes que alimentam o shader Vita: posição, pesos e índices.
+        // Registra apenas uma vez por programa para não inundar o log durante a partida.
+        static std::unordered_set<uint32_t> skin_inputs_logged;
+        if (skin_inputs_logged.size() < 48 && skin_inputs_logged.insert(vp->program).second) {
+            for (uint32_t pi = 0; pi < nparams; ++pi) {
+                const uint32_t pp = gxp_param(vp->program, pi);
+                if ((*ptr<uint8_t>(pp + 4) & 15) != 0) continue;
+                const char *nm = gstr(pp + rd32(pp));
+                const bool wanted = std::strstr(nm, "position") || std::strstr(nm, "Position") ||
+                                    std::strstr(nm, "weight") || std::strstr(nm, "Weight") ||
+                                    std::strstr(nm, "matrixIndex") || std::strstr(nm, "MatrixIndex");
+                if (!wanted) continue;
+                const uint32_t reg = rd32(pp + 12);
+                for (uint32_t ai = 0; ai < vp->attr_count; ++ai) {
+                    const uint8_t *ad = &vp->attributes[8 * ai];
+                    const uint32_t st = ad[0] | (ad[1] << 8), off = ad[2] | (ad[3] << 8);
+                    const uint32_t fmt = ad[4], comps = std::min((uint32_t)ad[5], 4u), areg = ad[6] | (ad[7] << 8);
+                    if (areg != reg || st >= 16 || !c.streams[st]) continue;
+                    const uint32_t stride = *reinterpret_cast<const uint16_t *>(&vp->streams[4 * st]);
+                    for (uint32_t sample = 0; sample < std::min(nv, 2u); ++sample) {
+                        const uint8_t *vtx = ptr<uint8_t>(c.streams[st] + (mini + sample) * stride + off);
+                        logf("vitart: SKIN_INPUT vp=%08x name=%s reg=%u stream=%u stride=%u offset=%u fmt=%u comps=%u vertex=%u addr=%08x raw=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x values=%.6f,%.6f,%.6f,%.6f",
+                             vp->program, nm, reg, st, stride, off, fmt, comps, sample, c.streams[st] + (mini + sample) * stride + off,
+                             vtx[0],vtx[1],vtx[2],vtx[3],vtx[4],vtx[5],vtx[6],vtx[7],vtx[8],vtx[9],vtx[10],vtx[11],vtx[12],vtx[13],vtx[14],vtx[15],
+                             comps > 0 ? attr_value(vtx,fmt,0) : 0.0f, comps > 1 ? attr_value(vtx,fmt,1) : 0.0f,
+                             comps > 2 ? attr_value(vtx,fmt,2) : 0.0f, comps > 3 ? attr_value(vtx,fmt,3) : 0.0f);
+                    }
+                    break;
+                }
+            }
+        }
+        uint32_t max_matrix_index = 0;
+        bool have_matrix_index = false;
+        for (uint32_t pi = 0; pi < nparams; ++pi) {
+            const uint32_t pp = gxp_param(vp->program, pi);
+            if ((*ptr<uint8_t>(pp + 4) & 15) != 0) continue;
+            const char *nm = gstr(pp + rd32(pp));
+            if (!std::strstr(nm, "matrixIndex") && !std::strstr(nm, "MatrixIndex")) continue;
+            const uint32_t reg = rd32(pp + 12);
+            for (uint32_t ai = 0; ai < vp->attr_count; ++ai) {
+                const uint8_t *ad = &vp->attributes[8 * ai];
+                const uint32_t st = ad[0] | (ad[1] << 8), off = ad[2] | (ad[3] << 8);
+                const uint32_t fmt = ad[4], comps = std::min((uint32_t)ad[5], 4u), areg = ad[6] | (ad[7] << 8);
+                if (areg != reg || st >= 16 || !c.streams[st]) continue;
+                const uint32_t stride = *reinterpret_cast<const uint16_t *>(&vp->streams[4 * st]);
+                if(fast && (fmt==0||fmt==10) && comps && nv){
+                    max_matrix_index=std::max(max_matrix_index,gxmperf::joint_max_u8(ptr<uint8_t>(c.streams[st]+mini*stride+off),stride,nv,comps));
+                    have_matrix_index=true;
+                } else for (uint32_t vi = 0; vi < nv; ++vi) {
+                    const uint8_t *vtx = ptr<uint8_t>(c.streams[st] + (mini + vi) * stride + off);
+                    for (uint32_t ch = 0; ch < comps; ++ch) {
+                        const float f = attr_value(vtx, fmt, ch);
+                        if (!std::isfinite(f) || f < 0.0f || f > 65535.0f) continue;
+                        max_matrix_index = std::max(max_matrix_index, (uint32_t)f);
+                        have_matrix_index = true;
+                    }
+                }
+                break;
+            }
+        }
+        if (have_matrix_index) {
+            // MatrixIndex identifica o osso; cada matriz 3x4 ocupa três linhas vec4.
+            // Incluímos as três linhas do último osso usado.
+            joint_rows = max_matrix_index * 3u + 3u;
+            const bool expanded=getenv("VITART_JOINT256")&&*getenv("VITART_JOINT256")=='1';
+            if (joint_rows > (expanded?768u:540u)) joint_rows = expanded?768u:540u;
+            static std::unordered_set<uint32_t> joint_extent_logged;
+            if (joint_extent_logged.insert(vp->program).second) logf("vitart: JOINT_DYNAMIC_EXTENT vp=%08x max_first_row=%u rows=%u stride=16",
+                 vp->program, max_matrix_index, joint_rows);
+        }
+    }
+    uint32_t joint_offset = 0;
+    pack_gxm_uniforms(vp->program, c.vuniforms, d.vert_uniforms, d.vert_uniforms_size, packed_vuniforms, joint_rows, &joint_offset);
+    // Decoded float attributes still feed the original vertex shader. Preserve its joint palette.
+    if (!packed_vuniforms.empty()) {
+        d.vert_uniforms = packed_vuniforms.data(), d.vert_uniforms_size = (uint32_t)packed_vuniforms.size();
+        // Binding 1 deve enxergar o pacote VLDST completo, começando no byte zero.
+        // O SPIR-V calcula bases relativas (ex.: Joint no byte 96 neste shader);
+        // deslocar o descritor para 8832 fazia o primeiro osso começar fora da base.
+        if (joint_rows) {
+            d.vert_memory = packed_vuniforms.data();
+            d.vert_memory_size = (uint32_t)packed_vuniforms.size();
+        }
+    }
+    if(skinned_draw && getenv("VITART_HEADLESS") && getenv("VITART_CHECK_ACTIVE_JOINTS") && joint_rows && joint_offset<packed_vuniforms.size()){
+        int index_attr=-1,weight_attr=-1;
+        for(size_t i=0;i<loc_names.size();++i){
+            if(loc_names[i].find("MatrixIndex")!=std::string::npos||loc_names[i].find("matrixIndex")!=std::string::npos)index_attr=int(i);
+            if(loc_names[i].find("Weight")!=std::string::npos||loc_names[i].find("weight")!=std::string::npos)weight_attr=int(i);
+        }
+        const typename decltype(d.raw_attrs)::value_type *ia=nullptr,*wa=nullptr;
+        for(const auto& a:d.raw_attrs){if(index_attr>=0&&a.location==loc_locations[index_attr])ia=&a;if(weight_attr>=0&&a.location==loc_locations[weight_attr])wa=&a;}
+        if(ia&&wa&&ia->stream<d.raw_streams.size()&&wa->stream<d.raw_streams.size()){
+            const auto& is=d.raw_streams[ia->stream];const auto& ws=d.raw_streams[wa->stream];
+            bool used[256]={};unsigned invalid=0,huge=0;
+            if(is.data&&ws.data&&ia->fmt==0&&wa->fmt==4&&ia->comps==4&&wa->comps==4){
+                for(uint32_t v=0;v<nv;v++){
+                    size_t a=size_t(v)*is.stride+ia->offset,b=size_t(v)*ws.stride+wa->offset;
+                    if(a+4>is.size||b+4>ws.size)break;
+                    for(unsigned k=0;k<4;k++)if(ws.data[b+k])used[is.data[a+k]]=true;
+                }
+                for(unsigned k=0;k<256;k++)if(used[k]){
+                    size_t off=size_t(joint_offset)+size_t(k)*48;
+                    if(off+48>packed_vuniforms.size()){invalid++;continue;}
+                    float m[12];memcpy(m,packed_vuniforms.data()+off,sizeof m);
+                    bool bad=false,big=false;
+                    for(float x:m){bad|=!std::isfinite(x);big|=std::isfinite(x)&&fabsf(x)>1000.f;}
+                    invalid+=bad;huge+=big;
+                }
+                static unsigned logged=0;
+                if((invalid||huge)&&logged++<64)
+                    logf("vitart: ACTIVE_JOINT_BAD frame=%u vp=%s guest=%08x invalid=%u huge=%u",g_present_frame.load(),spv_name(vp->program).c_str(),c.vuniforms[1],invalid,huge);
+            }
+        }
+    }
+    pack_gxm_uniforms(fp->program, c.funiforms, d.frag_uniforms, d.frag_uniforms_size, packed_funiforms);
+    if (!packed_funiforms.empty())
+        d.frag_uniforms = packed_funiforms.data(), d.frag_uniforms_size = (uint32_t)packed_funiforms.size();
+    if (skinned_draw && !packed_vuniforms.empty()) {
+        // Vita3K model: bind the original vertex streams and the complete GXM
+        // uniform memory. MatrixIndex/Weight are consumed by the translated USSE
+        // vertex program itself. No CPU pre-skinning, weight renormalization,
+        // identity-palette substitution, or mutation of guest vertex attributes.
+        d.vert_uniforms = packed_vuniforms.data();
+        d.vert_uniforms_size = (uint32_t)packed_vuniforms.size();
+        d.vert_memory = packed_vuniforms.data();
+        d.vert_memory_size = (uint32_t)packed_vuniforms.size();
+        static std::unordered_set<uint32_t> skin_gpu_draw_logged;
+        if (skin_gpu_draw_logged.insert(vp->program).second)
+            logf("vitart: SKIN_GPU_DRAW vp=%08x vertices=%u raw_attrs=%zu joint_offset=%u joint_rows=%u uniforms=%u",
+                 vp->program, nv, d.raw_attrs.size(), joint_offset, joint_rows, d.vert_uniforms_size);
+    }
+    // Skinning exclusivamente no vertex shader USSE traduzido, como no Vita3K.
+    // O caminho cru preserva a classe numérica inteira de MatrixIndex e Weight;
+    // não converter esses atributos em vec4 float antes do vertex shader.
+    if (skinned_draw && !packed_vuniforms.empty()) {
+        static std::unordered_set<uint32_t> skin_gpu_only_logged;
+        if (skin_gpu_only_logged.insert(vp->program).second)
+            logf("vitart: SKIN_GPU_ONLY vp=%08x: atributos e Joint preservados; skinning executado pelo shader", vp->program);
+    }
+    if (skinned_draw && getenv("VITART_HEADLESS_SKIN_CAPTURE")) {
+        // Bounded snapshot of the exact inputs consumed by the Vulkan vertex stage.
+        static std::unordered_set<uint32_t> captured;
+        if (captured.size()<16 && !captured.count(vp->program) && !d.raw_attrs.empty() &&
+            d.vertex_count && d.vertex_count<=65536 && d.index_count<=262144 &&
+            d.vert_uniforms && d.vert_uniforms_size<=1048576 && d.vert_memory && d.vert_memory_size<=1048576 &&
+            d.index_data && (d.index_size==2 || d.index_size==4)) {
+            uint64_t total=0;for(const auto& st:d.raw_streams)total+=st.size;
+            if(total<=8*1024*1024) {
+                std::filesystem::path dir("skin-captures");std::filesystem::create_directories(dir);
+                auto name=spv_name(vp->program);std::ofstream out(dir/(name+".bin"),std::ios::binary);
+                uint32_t h[]={0x534b4e31,d.vertex_count,d.index_count,d.index_size,uint32_t(d.vertex_offset),d.topology,
+                    uint32_t(d.raw_streams.size()),uint32_t(d.raw_attrs.size()),d.vert_uniforms_size,d.vert_memory_size,
+                    d.vs_size,d.target_w,d.target_h,g_present_frame.load(),joint_offset};
+                auto put=[&](const void* data,size_t size){out.write(reinterpret_cast<const char*>(data),size);};
+                put(h,sizeof h);put(d.vps,sizeof d.vps);
+                for(const auto& st:d.raw_streams){uint32_t m[]={st.stride,st.size,uint32_t(st.per_instance)};put(m,sizeof m);put(st.data,st.size);}
+                for(const auto& at:d.raw_attrs){uint32_t m[]={at.location,at.stream,at.offset,at.fmt,at.comps};put(m,sizeof m);}
+                put(d.index_data,size_t(d.index_count)*d.index_size);put(d.vert_uniforms,d.vert_uniforms_size);
+                put(d.vert_memory,d.vert_memory_size);put(d.vs,d.vs_size);out.close();
+                if(out){captured.insert(vp->program);logf("vitart: HEADLESS_SKIN_CAPTURE shader=%s vertices=%u indices=%u frame=%u",name.c_str(),d.vertex_count,d.index_count,g_present_frame.load());}
+            }
+        }
+    }
+    if (skinned_draw && getenv("VITART_HEADLESS") && getenv("VITART_HEADLESS_SKIN_DIAG")) {
+        static const auto flat = spv_read("skin_flat.spv");
+        static uint32_t first = UINT32_MAX, last = UINT32_MAX;
+        const uint32_t frame = g_present_frame.load();
+        if(first==UINT32_MAX) first=frame;
+        const uint32_t phase = ((frame-first)/180)%5;
+        if(last!=phase){last=phase;logf("vitart: SKIN_RASTER_DIAG phase=%u frame=%u first=%u",phase,frame,first);}
+        if(phase==1 || phase==2 || phase==3){d.depth_func=7;d.depth_write=false;d.stencil=false;}
+        if(phase==2 || phase==3){d.has_blend=false;}
+        if(phase==3 && flat){d.fs=flat->data();d.fs_size=uint32_t(flat->size()*4);d.fs_cube_mask=0;d.pbr=false;}
+    }
+    static uint32_t trace_target=0, trace_start_frame=0;
+    static size_t trace_magenta=0;
+    static unsigned trace_steps=0;
+    const bool trace_on=getenv("VITART_HEADLESS")&&getenv("VITART_SKIN_OVERDRAW_TRACE");
+    const bool trace_seed=trace_on && skinned_draw && !trace_target;
+    if(trace_seed) {
+        static const auto flat=spv_read("skin_flat.spv");
+        if(flat){d.fs=flat->data();d.fs_size=uint32_t(flat->size()*4);d.fs_cube_mask=0;d.pbr=false;}
+        d.depth_func=7;d.depth_write=false;d.stencil=false;d.has_blend=false;d.cull=0;
+        trace_target=d.target_addr;trace_start_frame=g_present_frame.load();
+    }
+    static unsigned immediate_count=0;
+    const bool immediate = skinned_draw && getenv("VITART_HEADLESS") && getenv("VITART_SKIN_IMMEDIATE") && immediate_count<9;
+    std::vector<uint8_t> before_skin;
+    uint32_t iw=0,ih=0;
+    if(immediate) {
+        // Isolate real fragment shader and depth state independently; diagnostic only.
+        const char* m=getenv("VITART_SKIN_IMMEDIATE_MODE");
+        int mode=m?atoi(m):0;
+        static const auto flat=spv_read("skin_flat.spv");
+        if((mode==0||mode==3)&&flat){d.fs=flat->data();d.fs_size=uint32_t(flat->size()*4);d.fs_cube_mask=0;d.pbr=false;}
+        if(mode==0||mode==1){d.depth_func=7;d.depth_write=false;d.stencil=false;d.has_blend=false;d.cull=0;}
+        logf("vitart: SKIN_MATERIAL_STATE id=%u mode=%d vp=%s fp=%s depth=%u write=%d stencil=%d blend=%08x enabled=%d",immediate_count,mode,spv_name(vp->program).c_str(),spv_name(fp->program).c_str(),d.depth_func,d.depth_write,d.stencil,d.blend,d.has_blend);
+        gvk::read_target(d.target_addr,before_skin,iw,ih);
+    }
+    const bool billboard_test=getenv("VITART_HEADLESS")&&getenv("VITART_BILLBOARD_TEST")&&spv_name(vp->program)=="5e02e615d0338f8b";
+    if(getenv("VITART_HEADLESS") && getenv("VITART_CROWD_CAPTURE") && (instances>1||billboard_test)){
+        static std::unordered_set<uint64_t> captured;
+        uint64_t key=(uint64_t(vp->program)<<32)|fp->program;
+        if(captured.size()<24&&captured.insert(key).second){
+            auto name=spv_name(vp->program);auto fname=spv_name(fp->program);
+            logf("vitart: CROWD_CAPTURE vp=%s fp=%s instances=%u vertices=%u indices=%u raw=%zu target=%08x depth=%u cull=%u blend=%08x",name.c_str(),fname.c_str(),instances,nv,d.index_count,d.raw_attrs.size(),d.target_addr,d.depth_func,d.cull,d.blend);
+            std::filesystem::create_directories("crowd-captures");
+            std::ofstream out("crowd-captures/"+name+"-"+fname+".bin",std::ios::binary);
+            uint32_t h[]={0x43524431,nv,d.index_count,d.index_size,uint32_t(d.vertex_offset),d.topology,uint32_t(d.raw_streams.size()),uint32_t(d.raw_attrs.size()),d.vert_uniforms_size,d.vert_memory_size,d.vs_size,d.target_w,d.target_h,g_present_frame.load(),instances};
+            auto put=[&](const void* p,size_t n){if(p&&n)out.write((const char*)p,n);};
+            put(h,sizeof h);put(d.vps,sizeof d.vps);
+            for(const auto& st:d.raw_streams){uint32_t a[]={st.stride,st.size,uint32_t(st.per_instance)};put(a,sizeof a);put(st.data,st.size);logf("vitart: CROWD_STREAM stride=%u size=%u instance=%d",st.stride,st.size,st.per_instance);}
+            for(const auto& at:d.raw_attrs){uint32_t a[]={at.location,at.stream,at.offset,at.fmt,at.comps};put(a,sizeof a);logf("vitart: CROWD_ATTR loc=%u stream=%u off=%u fmt=%u comps=%u",at.location,at.stream,at.offset,at.fmt,at.comps);}
+            put(d.index_data,size_t(d.index_count)*d.index_size);put(d.vert_uniforms,d.vert_uniforms_size);put(d.vert_memory,d.vert_memory_size);put(d.vs,d.vs_size);
+            std::ofstream gxp("crowd-captures/"+name+".gxp",std::ios::binary);gxp.write(ptr<char>(vp->program),rd32(vp->program+8));
+        }
+    }
+    if(crowd_producer){
+        crowd_atlas_addr=d.target_addr;
+        if(getenv("VITART_CROWD_NO_CULL"))d.cull=0;
+        if(crowd_atlas_draws<8)logf("vitart: CROWD_ATLAS_PRODUCER target=%08x viewport=%g,%g,%g,%g cull=%u textures=%zu",d.target_addr,d.vps[0],d.vps[1],d.vps[2],d.vps[3],d.cull,d.textures.size());
+    }
+    static unsigned billboard_reads=0;
+    std::vector<uint8_t> billboard_before;uint32_t bw=0,bh=0;
+    if(billboard_test&&billboard_reads<4){
+        logf("vitart: BILLBOARD_STATE mode=%s cull=%u depth=%u write=%d blend=%08x has=%d stencil=%d",getenv("VITART_BILLBOARD_MODE")?getenv("VITART_BILLBOARD_MODE"):"original",d.cull,d.depth_func,d.depth_write,d.blend,d.has_blend,d.stencil);
+        const char* m=getenv("VITART_BILLBOARD_MODE");
+        if(m&&atoi(m)==1)d.cull=0;
+        if(m&&atoi(m)==2){d.cull=0;d.depth_func=7;d.stencil=false;d.has_blend=false;}
+        gvk::read_target(d.target_addr,billboard_before,bw,bh);
+    }
+    const uint64_t tg = now_ns();
+    g_t_pinc += t_p1 - t_p0, g_t_uw += tg - t_p1;
+    g_t_tex += tg - t_tex0;
+    if (static const uint32_t dbg = getenv("VITART_DBG_FP") ? (uint32_t)strtoul(getenv("VITART_DBG_FP"), nullptr, 16) : 0;
+        dbg && fp->program == dbg) {
+        static int n = 0;
+        if (n++ % 200 == 0)
+            logf("dbg fp %08x: alvo %08x %ux%u vs %p fs %p idx %u vert %u attrs %u raw %zu tex %zu blend %d", dbg, d.target_addr,
+                 d.target_w, d.target_h, (const void *)d.vs, (const void *)d.fs, d.index_count, d.vertex_count, d.attr_count,
+                 d.raw_attrs.size(), d.textures.size(), (int)d.has_blend);
+    }
+    // Dois lados com profundidade diferente no verso (sombras do SFxT: frente "menor ou igual", verso "maior ou
+    // igual"): o Vulkan tem uma função só, então a frente e o verso vão em dois desenhos, cada um descartando o outro lado.
+    const uint32_t bfunc = (c.back_depth_func >> 22) & 7;
+    const bool bwrite = c.back_depth_write == 0;
+    bool drew;
+    if (!skinned_draw && c.two_sided && (bfunc != d.depth_func || bwrite != d.depth_write || c.back_depth_bias_factor!=d.depth_bias_factor || c.back_depth_bias_units!=d.depth_bias_units) && !g_dbg_zalways) {
+        const uint32_t ffunc = d.depth_func;
+        const bool fwrite = d.depth_write;
+        d.face = 1;
+        drew = gvk::draw(d);
+        d.face = 2, d.depth_func = bfunc, d.depth_write = bwrite;
+        d.depth_bias_factor=c.back_depth_bias_factor;d.depth_bias_units=c.back_depth_bias_units;        drew = gvk::draw(d) && drew;
+        d.face = 0, d.depth_func = ffunc, d.depth_write = fwrite;
+        d.depth_bias_factor=c.depth_bias_factor;d.depth_bias_units=c.depth_bias_units;
+        g_two_sided_draws++;
+    } else
+        drew = gvk::draw(d);
+    if(billboard_test&&billboard_reads<4){
+        std::vector<uint8_t> px;uint32_t w=0,h=0;unsigned id=billboard_reads++;
+        if(gvk::read_target(d.target_addr,px,w,h)&&px.size()==billboard_before.size()){
+            size_t diff=0;for(size_t i=0;i+3<px.size();i+=4)diff+=memcmp(px.data()+i,billboard_before.data()+i,4)!=0;
+            char name[80];snprintf(name,sizeof name,"billboard-%u-after.ppm",id);
+            if(FILE*f=fopen(name,"wb")){fprintf(f,"P6\n%u %u\n255\n",w,h);for(size_t i=0;i<px.size();i+=4)fwrite(px.data()+i,1,3,f);fclose(f);}
+            logf("vitart: BILLBOARD_RESULT id=%u changed=%zu drew=%d target=%08x",id,diff,drew,d.target_addr);
+        }
+    }
+    if(crowd_producer&&crowd_atlas_draws<8){
+        std::vector<uint8_t> px;uint32_t w=0,h=0;unsigned id=crowd_atlas_draws++;
+        if(gvk::read_target(d.target_addr,px,w,h)&&px.size()==size_t(w)*h*4){
+            char name[96];snprintf(name,sizeof name,"crowd-atlas-%02u.rgba",id);
+            if(FILE* f=fopen(name,"wb")){fwrite(&w,4,1,f);fwrite(&h,4,1,f);fwrite(px.data(),1,px.size(),f);fclose(f);}
+            size_t color=0,alpha=0;for(size_t i=0;i+3<px.size();i+=4){color+=(px[i]||px[i+1]||px[i+2]);alpha+=px[i+3]!=0;}
+            logf("vitart: CROWD_ATLAS_PIXELS id=%u size=%ux%u color=%zu alpha=%zu",id,w,h,color,alpha);
+        }
+    }
+    if(drew && skinned_draw && getenv("VITART_HEADLESS") && getenv("VITART_SKIN_FINAL_TRACE")){
+        uint32_t expected=UINT32_MAX;
+        skin_first_frame.compare_exchange_strong(expected,g_present_frame.load());
+    }
+    if(trace_on && trace_target && d.target_addr==trace_target && trace_steps<180 && g_present_frame.load()<=trace_start_frame+2){
+        std::vector<uint8_t> px;uint32_t w=0,h=0;
+        if(gvk::read_target(trace_target,px,w,h)){
+            size_t magenta=0;
+            for(size_t i=0;i+3<px.size();i+=4)if(px[i]>220&&px[i+1]<35&&px[i+2]>220)++magenta;
+            if(trace_seed||magenta!=trace_magenta){
+                logf("vitart: SKIN_OVERDRAW step=%u frame=%u target=%08x vp=%s fp=%s skin=%d depth=%u/%d blend=%08x indices=%u magenta=%zu->%zu",trace_steps,g_present_frame.load(),trace_target,spv_name(vp->program).c_str(),spv_name(fp->program).c_str(),skinned_draw,d.depth_func,d.depth_write,d.blend,d.index_count,trace_magenta,magenta);
+                char name[96];snprintf(name,sizeof name,"skin_trace_%03u.ppm",trace_steps);
+                if(FILE* f=fopen(name,"wb")){fprintf(f,"P6\n%u %u\n255\n",w,h);for(size_t i=0;i<px.size();i+=4)fwrite(px.data()+i,1,3,f);fclose(f);}
+                trace_magenta=magenta;
+            }
+            ++trace_steps;
+        }
+    }
+    if(immediate){
+        std::vector<uint8_t> after;uint32_t w=0,h=0;
+        bool got=gvk::read_target(d.target_addr,after,w,h);
+        size_t changed=0,magenta=0;
+        if(got)for(size_t i=0;i+3<after.size();i+=4){
+            if(before_skin.size()==after.size()&&memcmp(before_skin.data()+i,after.data()+i,4))++changed;
+            if(after[i]>220&&after[i+1]<35&&after[i+2]>220)++magenta;
+        }
+        logf("vitart: SKIN_IMMEDIATE id=%u shader=%s target=%08x frame=%u before=%zu after=%zu changed=%zu magenta=%zu drew=%d",immediate_count,spv_name(vp->program).c_str(),d.target_addr,g_present_frame.load(),before_skin.size(),after.size(),changed,magenta,drew);
+        auto save=[&](const char* side,const std::vector<uint8_t>& px,uint32_t ww,uint32_t hh){
+            if(px.size()!=size_t(ww)*hh*4)return;
+            char name[96];snprintf(name,sizeof name,"skin_immediate_%02u_%s.ppm",immediate_count,side);
+            if(FILE* f=fopen(name,"wb")){fprintf(f,"P6\n%u %u\n255\n",ww,hh);for(size_t i=0;i<px.size();i+=4)fwrite(px.data()+i,1,3,f);fclose(f);}
+        };
+        save("before",before_skin,iw,ih);save("after",after,w,h);++immediate_count;
+    }
+    g_t_gvk += now_ns() - tg;
+    d.raw_streams.swap(raw_streams), d.raw_attrs.swap(raw_attrs), d.textures.swap(tex_tls); // a capacidade volta ao rascunho
+    keep.clear();
+    if (!drew) {
+        ++g_shader_draw_failed;
+        logf("vitart: desenho Vulkan falhou: %s", gvk::last_error());
+    } else
+        g_vk_draws++;
+}
+
+// Travadas: quadro com intervalo > 25 ms (depois do carregamento) vai para o log com o que aconteceu
+// nele -- texturas e pipelines novos, tempos de criação --, e a cada 10 s sai um resumo do ritmo.
+extern std::atomic<int> g_limite_fps; // hle_sys.cpp
+static void hitch_tick() {
+    using clk = std::chrono::steady_clock;
+    static clk::time_point last = clk::now(), window = clk::now();
+    static gvk::Stats prev{};
+    static uint32_t frames = 0, wframes = 0, slow = 0, logged = 0;
+    static double worst = 0;
+    const auto now = clk::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+    last = now;
+    const gvk::Stats st = gvk::peek_stats();
+    auto d64 = [](uint64_t a, uint64_t b) { return a >= b ? a - b : a; };
+    auto d32 = [](uint32_t a, uint32_t b) { return a >= b ? a - b : a; };
+    frames++, wframes++;
+    if (frames > 300 && ms > (g_limite_fps.load() == 30 ? 45.0 : 25.0)) { // com o limite de 30, o quadro normal tem 33 ms
+        slow++;
+        worst = ms > worst ? ms : worst;
+        if (logged++ < 400)
+            logf("vitart: travada %.1f ms (quadro %u): texturas novas %u (%.1f ms), pipelines %u (%.1f ms), cópias %u, "
+                 "espera GPU %.1f ms",
+                 ms, g_present_frame.load(), d32(st.uploads, prev.uploads), d64(st.alloc_ns, prev.alloc_ns) / 1e6,
+                 d32(st.pipes, prev.pipes), d64(st.pipe_ns, prev.pipe_ns) / 1e6, d32(st.snapshots, prev.snapshots),
+                 d64(st.wait_ns, prev.wait_ns) / 1e6);
+    }
+    prev = st;
+    if (now - window > std::chrono::seconds(10)) {
+        if (frames > 300) logf("vitart: ritmo: %u quadros em 10 s, %u acima de 25 ms (pior %.1f ms)", wframes, slow, worst);
+        static uint64_t pbr_prev = 0, draws_prev = 0;
+        if (g_pbr_draws != pbr_prev)
+            logf("vitart: PBR em %llu de %llu desenhos nos últimos 10 s", (unsigned long long)(g_pbr_draws - pbr_prev),
+                 (unsigned long long)(g_vk_draws - draws_prev));
+        pbr_prev = g_pbr_draws, draws_prev = g_vk_draws;
+        logf("vitart: PBR recusado: sem material %llu, blend %llu, sem variante %llu, sem perspectiva %llu",
+             (unsigned long long)g_pbr_why[0], (unsigned long long)g_pbr_why[1], (unsigned long long)g_pbr_why[2],
+             (unsigned long long)g_pbr_why[3]);
+        for (auto &[b, n] : g_pbr_blends)
+            if (n > 1000) logf("vitart:   blend recusado 0x%08x: %llu desenhos", b, (unsigned long long)n);
+        g_pbr_blends.clear();
+        g_pbr_why[0] = g_pbr_why[1] = g_pbr_why[2] = g_pbr_why[3] = 0;
+        {
+            uint32_t ps[6];
+            gvk::post_stats(ps);
+            logf("vitart: pós: %u aplicados, sem matriz %u, sem ponto do HUD %u, alvo da tela 0x%08x, último 3D %u, HUD em %u",
+                 ps[0], ps[1], ps[2], ps[3], ps[4], ps[5]);
+            float fv[4];
+            gvk::post_focus_values(fv);
+            logf("vitart: pós: foco %.3f, alvo %.3f, profundidade mín %.7f máx %.7f", fv[0], fv[1], fv[2], fv[3]);
+        }
+        window = now, slow = 0, worst = 0, wframes = 0;
+    }
+}
+
+void gxm_present(uint32_t fb) {
+    if (g_vk != 1) return;
+    if (g_dq_pular) { // quadro pulado: nada foi à GPU, a tela fica com o anterior
+        game_options_tick();
+        return;
+    }
+    if (limite_30_por_pulo()) { // a cada 10 s: o ritmo do jogo (60 = velocidade certa) e o da tela
+        using clk = std::chrono::steady_clock;
+        static clk::time_point t0 = clk::now();
+        static uint32_t q0 = 0, n = 0, p0 = 0, f0 = 0;
+        n++;
+        const auto agora = clk::now();
+        if (agora - t0 >= std::chrono::seconds(10)) {
+            const double sec = std::chrono::duration<double>(agora - t0).count();
+            const uint32_t pu = g_cenas_puladas.load(), fe = g_cenas_feitas.load();
+            const uint32_t dp = pu - p0, df = fe - f0;
+            logf("vitart: 30 por pulo: %.1f quadros do jogo/s, %.1f na tela/s, %u cenas puladas e %u desenhadas (%.0f%%)",
+                 (present_count() - q0) / sec, n / sec, dp, df, dp + df ? 100.0 * dp / (dp + df) : 0.0);
+            t0 = agora, q0 = present_count(), n = 0, p0 = pu, f0 = fe;
+        }
+    }
+    hitch_tick();
+    { // widescreen nativo: a largura que a proporção escolhida pede agora (só na luta); troca entre quadros
+        const float w = gvk::widen_desejado(vt::contexto_controles() == 2);
+        if (std::fabs(w - gvk::aspect_widen()) > 0.002f) {
+            const bool ok = gvk::set_aspect_widen(w);
+            logf("vitart: widescreen nativo: largura x%.3f %s (3D %llu, falhou %llu, HUD no centro %llu)", w, ok ? "ligada" : "FALHOU",
+                 (unsigned long long)g_uw_wvp, (unsigned long long)g_uw_wvp_falhou, (unsigned long long)g_uw_centro);
+        }
+        static uint32_t nq = 0;
+        if (w > 1.002f && ++nq % 600 == 0)
+            logf("vitart: widescreen nativo: x%.3f, 3D alargados %llu, HUD da luta %llu, HUD Scaleform %llu, sem mexer %llu", w,
+                 (unsigned long long)g_uw_wvp, (unsigned long long)g_uw_orto, (unsigned long long)g_uw_centro,
+                 (unsigned long long)g_uw_wvp_falhou);
+    }
+    game_options_tick(); // opções do PC no menu de pausa do jogo (game_options.cpp)
+    if (g_texcache_flush.exchange(false)) {
+        const std::lock_guard<std::mutex> lock(g_vk_mutex);
+        g_texcache.clear(); // tudo é decodificado de novo no próximo uso, com ou sem o pack
+        g_texpack_bytes = 0;
+        logf("vitart: texturas HD %s", g_texpack_on ? "ligadas" : "desligadas");
+    }
+    {
+        const std::lock_guard<std::mutex> lock(g_vk_mutex);
+        pbr::tick(g_present_frame.load()); // pbr.ini ao vivo e mapas parados fora da memória
+    }
+    if (g_texpack_bytes > texpack_orcamento()) {
+        const std::lock_guard<std::mutex> lock(g_vk_mutex);
+        const uint32_t now = g_present_frame.load();
+        for (auto &[k, e] : g_texcache)
+            if (e.rw && e.px && now - e.checked > 300) {
+                g_texpack_bytes -= std::min<uint64_t>(g_texpack_bytes, e.px->size());
+                e.px.reset();
+            }
+    }
+    enemy_hp_draw(fb); // barras de vida dos inimigos (enemy_hp.cpp), antes da captura e do present
+    static uint32_t frame = 0;
+    static const uint32_t dump_at = getenv("VITART_VK_DUMP") ? (uint32_t)std::atoi(getenv("VITART_VK_DUMP")) : 0; // diagnostic captures are opt-in
+    static const bool pbr_ab = getenv("VITART_PBR_AB") != nullptr;
+    // a leitura do alvo pode ver um quadro anterior (quadros em voo): o PBR fica desligado por 4 quadros
+    // e a captura sem ele é a do último
+    static int ab_left = 0;
+    // cena remasterizada: o quadro dela vai para a tela no lugar do alvo (e para a captura também)
+    const uint8_t *vf = nullptr;
+    uint32_t vw = 0, vh = 0;
+    const bool vid = video_hd_frame(video_bink_frame(), vf, vw, vh);
+    const bool ab_dump = ab_left > 0 && --ab_left == 0;
+    if (ab_dump) g_pbr_ab_off = false, gvk::set_post_bypass(false);
+    static const uint32_t dump_de = getenv("VITART_VK_DUMP_DE") ? (uint32_t)std::atoi(getenv("VITART_VK_DUMP_DE")) : 0;
+    static const uint32_t dump_ate = getenv("VITART_VK_DUMP_ATE") ? (uint32_t)std::atoi(getenv("VITART_VK_DUMP_ATE")) : UINT32_MAX;
+    if (++frame == dump_at || ab_dump || (dump_at && frame >= dump_de && frame <= dump_ate && frame % (dump_at < 300 ? dump_at : 300) == 0)) {
+        if (pbr_ab && !ab_dump) g_pbr_ab_off = true, ab_left = 4, gvk::set_post_bypass(true);
+        // Quadro apresentado em PPM (RGB): medir a imagem sem captura de tela.
+        std::vector<uint8_t> px;
+        uint32_t w, h;
+        if (vid) px.assign(vf, vf + (size_t)vw * vh * 4), w = vw, h = vh;
+        if (vid || gvk::read_target(fb, px, w, h)) {
+            if (menu::aberto()) { // a captura de teste também mostra o menu de opções (na tela ele vai direto na swapchain)
+                gvk::BannerImage bi;
+                if (gvk::render_menu_panel(menu::painel(), h, bi) && bi.w <= w && bi.h <= h) {
+                    const uint32_t x0 = (w - bi.w) / 2, y0 = (h - bi.h) / 2;
+                    for (uint32_t y = 0; y < bi.h; y++)
+                        for (uint32_t x = bi.row_from[y]; x < bi.row_to[y]; x++) {
+                            const uint32_t c = bi.px[(size_t)y * bi.w + x]; // BGRA
+                            uint8_t *o = &px[4 * ((size_t)(y0 + y) * w + x0 + x)];
+                            o[0] = (uint8_t)(c >> 16), o[1] = (uint8_t)(c >> 8), o[2] = (uint8_t)c;
+                        }
+                }
+            }
+            char path[96];
+            // VITART_VK_DUMP_PREFIXO: duas instâncias na mesma pasta (teste online) sem sobrescrever uma à outra
+            static const char *prefixo = getenv("VITART_VK_DUMP_PREFIXO") ? getenv("VITART_VK_DUMP_PREFIXO") : "/storage/emulated/0/Download/FIFA15Vita-Logs/";
+            std::snprintf(path, sizeof path, "%svkframe_%05u.ppm", prefixo, frame);
+            if (FILE *f = fopen(path, "wb")) {
+                fprintf(f, "P6\n%u %u\n255\n", w, h);
+                for (size_t i = 0; i < (size_t)w * h; i++) fwrite(&px[4 * i], 1, 3, f);
+                fclose(f);
+            }
+            logf("vitart: quadro %u apresentado -> %s (%llu desenhos Vulkan, %llu sem shader)", frame, path,
+                 (unsigned long long)g_vk_draws, (unsigned long long)g_vk_skipped);
+            // Diagnóstico FIFA15: salvar todos os alvos conhecidos para localizar a cena antes da composição.
+            const auto alvos_diag = getenv("VITART_VK_DUMP_ALL_TARGETS") ? gvk::targets() : std::vector<uint32_t>{};
+            logf("vitart: diagnóstico de alvos no quadro %u: %zu alvos; framebuffer apresentado 0x%08x", frame, alvos_diag.size(), fb);
+            for (uint32_t alvo : alvos_diag) {
+                std::vector<uint8_t> alvo_px;
+                uint32_t alvo_w = 0, alvo_h = 0;
+                if (!gvk::read_target(alvo, alvo_px, alvo_w, alvo_h)) {
+                    logf("vitart: alvo diagnóstico 0x%08x: leitura falhou", alvo);
+                    continue;
+                }
+                uint8_t mn = 255, mx = 0;
+                uint64_t nz = 0;
+                for (size_t j = 0; j < (size_t)alvo_w * alvo_h; ++j) {
+                    const uint8_t r = alvo_px[j * 4], g = alvo_px[j * 4 + 1], b = alvo_px[j * 4 + 2];
+                    mn = std::min(mn, std::min(r, std::min(g, b)));
+                    mx = std::max(mx, std::max(r, std::max(g, b)));
+                    nz += (r != 0 || g != 0 || b != 0);
+                }
+                char alvo_path[112];
+                std::snprintf(alvo_path, sizeof alvo_path, "%salvo_%05u_%08x.ppm", prefixo, frame, alvo);
+                if (FILE *af = fopen(alvo_path, "wb")) {
+                    fprintf(af, "P6\n%u %u\n255\n", alvo_w, alvo_h);
+                    for (size_t j = 0; j < (size_t)alvo_w * alvo_h; ++j) fwrite(&alvo_px[j * 4], 1, 3, af);
+                    fclose(af);
+                }
+                logf("vitart: alvo diagnóstico 0x%08x %ux%u: RGB min %u max %u pixels não pretos %llu/%llu -> %s",
+                     alvo, alvo_w, alvo_h, mn, mx, (unsigned long long)nz,
+                     (unsigned long long)((size_t)alvo_w * alvo_h), alvo_path);
+                std::vector<uint8_t> dep_px;
+                uint32_t dep_w = 0, dep_h = 0;
+                if (gvk::read_target(alvo | 1u, dep_px, dep_w, dep_h) && dep_px.size() >= (size_t)dep_w * dep_h * 4) {
+                    const float *z = reinterpret_cast<const float *>(dep_px.data());
+                    float zmin = 1.0e9f, zmax = -1.0e9f;
+                    uint64_t zchanged = 0;
+                    for (size_t j = 0; j < (size_t)dep_w * dep_h; ++j) {
+                        zmin = std::min(zmin, z[j]); zmax = std::max(zmax, z[j]);
+                        zchanged += std::isfinite(z[j]) && std::fabs(z[j] - 1.0f) > 0.00001f;
+                    }
+                    logf("vitart: profundidade alvo 0x%08x: min %.6f max %.6f pixels alterados %llu/%llu",
+                         alvo, zmin, zmax, (unsigned long long)zchanged,
+                         (unsigned long long)((size_t)dep_w * dep_h));
+                } else logf("vitart: profundidade alvo 0x%08x: leitura falhou", alvo);
+            }
+        }
+    }
+    // Depuração: VITART_VK_DUMP_ALVOS=<quadro> grava a cor de todos os alvos conhecidos (alvo_<endereço>.ppm).
+    static const uint32_t alvos_at = getenv("VITART_VK_DUMP_ALVOS") ? (uint32_t)std::atoi(getenv("VITART_VK_DUMP_ALVOS")) : 0;
+    if (alvos_at && frame % alvos_at == 0)
+        for (uint32_t a : {0xa0480000u, 0xa0900000u, 0xa1040000u, 0xa1140000u, 0xa1180000u, 0xa0b80000u, 0xa06c0000u}) {
+            std::vector<uint8_t> px;
+            uint32_t w, h;
+            if (!gvk::read_target(a, px, w, h)) continue;
+            char path[64];
+            std::snprintf(path, sizeof path, "alvo_%05u_%08x.ppm", frame, a);
+            if (FILE *f = fopen(path, "wb")) {
+                fprintf(f, "P6\n%u %u\n255\n", w, h);
+                for (size_t i = 0; i < (size_t)w * h; i++) fwrite(&px[4 * i], 1, 3, f);
+                fclose(f);
+            }
+            {
+                std::vector<uint8_t> dp;
+                uint32_t dw2, dh2;
+                if (gvk::read_target(a | 1, dp, dw2, dh2)) {
+                    const float *z = reinterpret_cast<const float *>(dp.data());
+                    float mn = 1e9f, mxz = -1e9f;
+                    double sm = 0;
+                    for (size_t i = 0; i < (size_t)dw2 * dh2; i++) mn = std::min(mn, z[i]), mxz = std::max(mxz, z[i]), sm += z[i];
+                    logf("dbg profundidade %u alvo %08x %ux%u: min %.5f max %.5f media %.5f", frame, a, dw2, dh2, mn, mxz,
+                         sm / ((double)dw2 * dh2));
+                }
+            }
+            std::snprintf(path, sizeof path, "alvo_%05u_%08x_a.pgm", frame, a);
+            if (FILE *f = fopen(path, "wb")) {
+                fprintf(f, "P5\n%u %u\n255\n", w, h);
+                for (size_t i = 0; i < (size_t)w * h; i++) fwrite(&px[4 * i + 3], 1, 1, f);
+                fclose(f);
+            }
+        }
+    g_present_frame++;
+    if (!gvk::is_target(fb)) {
+        static int warned = 0;
+        if (warned++ < 3) logf("vitart: apresentar 0x%08x: não é alvo de nenhuma cena", fb);
+    }
+    const uint64_t tp = now_ns();
+    if (vid) gvk::set_video_frame(vf, vw, vh);
+    const bool presented_ok=gvk::present(fb);
+    // Count only successful presentations that contain newly issued draw calls.
+    if(getenv("VITART_HEADLESS")&&getenv("VITART_PERF_RENDERED")){
+        static uint64_t previous_draws=0,begin=0;
+        static unsigned rendered=0,callbacks=0;
+        const uint64_t t=now_ns(),delta=g_vk_draws-previous_draws;
+        previous_draws=g_vk_draws;
+        if(!begin)begin=t;
+        ++callbacks;
+        if(presented_ok&&delta>0)++rendered;
+        if(frame%120==0){
+            const int fast_mode=getenv("VITART_HEADLESS")&&getenv("VITART_PERF_AB")?int((frame/120u-1u)&1u):int(gxm_perf_fast());
+            logf("PERF_RENDER frame=%u elapsed_ms=%.3f rendered=%u callbacks=%u draws=%llu fast=%d",frame,(t-begin)/1e6,rendered,callbacks,(unsigned long long)g_vk_draws,fast_mode);
+            begin=t;rendered=callbacks=0;
+        }
+    }
+    if(getenv("VITART_HEADLESS") && getenv("VITART_SKIN_FINAL_TRACE")){
+        auto first=skin_first_frame.load();
+        if(first!=UINT32_MAX && g_present_frame.load()>=first && g_present_frame.load()<=first+12){
+            for(auto addr:gvk::targets()){
+                if(addr!=0xa5a06000u&&addr!=0xa5c04000u&&addr!=0xa5e02000u&&addr!=fb)continue;
+                std::vector<uint8_t> px;uint32_t w=0,h=0;
+                if(!gvk::read_target(addr,px,w,h)||px.size()!=size_t(w)*h*4)continue;
+                char name[96];snprintf(name,sizeof name,"skin_final_%05u_%08x%s.ppm",g_present_frame.load(),addr,addr==fb?"_present":"");
+                if(FILE* f=fopen(name,"wb")){fprintf(f,"P6\n%u %u\n255\n",w,h);for(size_t i=0;i<px.size();i+=4)fwrite(px.data()+i,1,3,f);fclose(f);}
+                logf("vitart: SKIN_FINAL_CAPTURE frame=%u target=%08x presented=%d",g_present_frame.load(),addr,addr==fb);
+            }
+        }
+    }
+
+    g_t_present += now_ns() - tp;
+    if (census() && frame % 600 == 0) {
+        for (auto &[k, n] : g_census) logf("vitart: censo: %s: %llu", k.c_str(), (unsigned long long)n);
+    }
+    if (frame % 120 == 0) {
+        logf("vitart: SHADER_AUDIT frame=%u loaded=%llu missing=%llu skipped=%llu failed_draws=%llu draws=%llu",frame,(unsigned long long)g_shader_load_ok.load(),(unsigned long long)g_shader_load_missing.load(),(unsigned long long)g_vk_skipped,(unsigned long long)g_shader_draw_failed.load(),(unsigned long long)g_vk_draws);
+        logf("vitart: tempo por quadro (média de 120): vk_draw %.1f ms (gvk::draw %.1f ms), apresentar %.1f ms",
+             g_t_draw.exchange(0) / 120e6, g_t_gvk.exchange(0) / 120e6, g_t_present.exchange(0) / 120e6);
+        logf("vitart:   hle por quadro: índices %.1f ms, atributos %.1f ms, estado+texturas %.1f ms",
+             g_t_idx.exchange(0) / 120e6, g_t_attr.exchange(0) / 120e6, g_t_tex.exchange(0) / 120e6);
+        if (frame % 600 == 0) { // as mais redecodificadas nos últimos 600 quadros
+            std::vector<std::pair<uint32_t, Redec>> v;
+            {
+                std::lock_guard<std::mutex> lk(g_redec_m);
+                v.assign(g_redec.begin(), g_redec.end());
+                g_redec.clear();
+            }
+            std::sort(v.begin(), v.end(), [](auto &x, auto &y) { return x.second.vezes > y.second.vezes; });
+            uint32_t total = 0;
+            for (auto &x : v) total += x.second.vezes;
+            if (total) logf("vitart:   redecodificadas em 600 quadros: %u vezes, %zu texturas", total, v.size());
+            for (size_t i = 0; i < v.size() && i < 6; i++)
+                logf("vitart:     0x%08x base 0x%08x %ux%u %u bytes: %u vezes (conteúdo mudou %u, ícone %u)", v[i].first, v[i].second.base,
+                     v[i].second.w, v[i].second.h, v[i].second.n, v[i].second.vezes, v[i].second.mudou, v[i].second.icone);
+        }
+        logf("vitart:   estado+texturas: conferência %.2f ms, decodificação %.2f ms (%.1f texturas), pincel %.2f ms, widescreen %.2f ms",
+             g_t_hash.exchange(0) / 120e6, g_t_dec.exchange(0) / 120e6, g_n_dec.exchange(0) / 120.0, g_t_pinc.exchange(0) / 120e6,
+             g_t_uw.exchange(0) / 120e6);
+        const gvk::Stats s = gvk::take_stats();
+        logf("vitart:   gvk por quadro: espera %.1f ms, GPU %.1f ms, imagens %.1f ms, pipelines %.1f ms, anel %.1f ms, "
+             "descritores %.1f ms; %.1f envios, %.1f desenhos, %.1f cópias de alvo, %.1f texturas, %u pipelines novos; "
+             "%.1f passadas, %.1f barreiras, %.1f leituras diretas de alvo, %.1f limpezas na passada; apresentação: imagem %.1f ms, anterior %.1f ms, entrega %.1f ms; "
+             "anel %.2f MB copiados, %.2f MB reaproveitados; GPU do pós %.1f ms, GPU da apresentação %.1f ms, passadas %.2f Mpx",
+             s.wait_ns / 120e6, s.gpu_ns / 120e6, s.alloc_ns / 120e6, s.pipe_ns / 120e6, s.ring_ns / 120e6,
+             s.desc_ns / 120e6, s.submits / 120.0, s.draws / 120.0, s.snapshots / 120.0, s.uploads / 120.0, s.pipes, s.passes / 120.0, s.barriers / 120.0, s.direct_reads / 120.0, s.clears_in_pass / 120.0,
+             s.acquire_ns / 120e6, s.pfence_ns / 120e6, s.qpresent_ns / 120e6, s.ring_bytes / 120e6, s.reused_bytes / 120e6,
+             s.post_gpu_ns / 120e6, s.pres_gpu_ns / 120e6, s.pass_px / 120e6);
+    }
+    if (gvk::window_closed()) {
+        logf("vitart: janela fechada (%llu desenhos Vulkan, %llu sem shader, %llu de texto em 4:3)", (unsigned long long)g_vk_draws,
+             (unsigned long long)g_vk_skipped, (unsigned long long)g_text_draws);
+        gvk::shutdown();
+        std::exit(0);
+    }
+}
+
+// =============================================================== inicialização
+struct DisplayEntry {
+    std::vector<uint8_t> data;
+    bool pular = false; // quadro pulado (limite de 30 por pulo): o callback roda, a apresentação não
+};
+static uint32_t g_display_cb = 0, g_display_data_size = 0, g_display_max_pending = 2;
+static std::mutex g_dq_mutex;
+static std::condition_variable g_dq_cv;
+static std::deque<DisplayEntry> g_dq;
+static uint32_t g_dq_buffer = 0; // cópia dos dados do callback no guest (uma por entrada pendente)
+
+static void display_thread(Thread *t) {
+    for (;;) {
+        DisplayEntry e;
+        {
+            std::unique_lock<std::mutex> lock(g_dq_mutex);
+            g_dq_cv.wait(lock, [] { return !g_dq.empty(); });
+            e = std::move(g_dq.front());
+        }
+        g_dq_pular = e.pular;
+        if (g_display_cb) {
+            std::memcpy(ptr<uint8_t>(g_dq_buffer), e.data.data(), e.data.size());
+            call_guest(&t->ctx, g_display_cb, { g_dq_buffer });
+        }
+        g_dq_pular = false;
+        {
+            const std::lock_guard<std::mutex> lock(g_dq_mutex);
+            g_dq.pop_front();
+        }
+        g_dq_cv.notify_all();
+        report_frame();
+    }
+}
+
+VT_HLE(sceGxmInitialize) {
+    const uint32_t p = arg(ctx, 0);
+    if (!p) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    g_display_max_pending = rd32(p + 4) ? rd32(p + 4) : 2;
+    g_display_cb = rd32(p + 8);
+    g_display_data_size = rd32(p + 12);
+    g_dq_buffer = new_object(g_display_data_size ? g_display_data_size : 16, "gxm:display-data");
+    dump_init();
+    spawn_host_thread("SceGxmDisplayQueue", display_thread);
+    logf("vitart: sceGxmInitialize: callback 0x%08x, dados %u bytes, até %u pendentes, parameter buffer 0x%x",
+        g_display_cb, g_display_data_size, g_display_max_pending, rd32(p + 16));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmTerminate) { ret(ctx, SCE_OK); }
+VT_HLE(sceGxmMapMemory) {
+    const uint32_t base = arg(ctx, 0), size = arg(ctx, 1), attrib = arg(ctx, 2);
+    static uint32_t logged = 0;
+    if (logged++ < 128) {
+        uint32_t rs = 0, rz = 0; std::string rw;
+        const bool found = base && region_of(base, &rs, &rz, &rw);
+        logf("vitart: GXM_MAP_MEMORY base=%08x size=%08x attrib=%08x region=%d:%08x+%x:%s lr=%08x",
+             base, size, attrib, found ? 1 : 0, rs, rz, found ? rw.c_str() : "?", ctx->r[14]);
+    }
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmUnmapMemory) {
+    const uint32_t base = arg(ctx, 0), size = arg(ctx, 1);
+    static uint32_t logged = 0;
+    if (logged++ < 64) logf("vitart: GXM_UNMAP_MEMORY base=%08x size=%08x lr=%08x", base, size, ctx->r[14]);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmMapVertexUsseMemory) {
+    if (arg(ctx, 2)) wr32(arg(ctx, 2), arg(ctx, 0));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmMapFragmentUsseMemory) {
+    if (arg(ctx, 2)) wr32(arg(ctx, 2), arg(ctx, 0));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmUnmapVertexUsseMemory) { ret(ctx, SCE_OK); }
+VT_HLE(sceGxmUnmapFragmentUsseMemory) { ret(ctx, SCE_OK); }
+
+VT_HLE(sceGxmCreateContext) {
+    // (const SceGxmContextParams *params, SceGxmContext **context)
+    const uint32_t p = arg(ctx, 0);
+    if (!p || !arg(ctx, 1)) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    auto c = std::make_shared<Context>();
+    c->vertex_ring = rd32(p + 16);
+    c->vertex_ring_size = rd32(p + 20);
+    c->fragment_ring = rd32(p + 24);
+    c->fragment_ring_size = rd32(p + 28);
+    const uint32_t h = new_object(0x100, "gxm:context");
+    {
+        const std::lock_guard<std::mutex> lock(g_gxm_mutex);
+        g_contexts[h] = c;
+    }
+    wr32(arg(ctx, 1), h);
+    logf("vitart: sceGxmCreateContext -> 0x%08x (anel de vértices 0x%08x+0x%x, de fragmentos 0x%08x+0x%x)", h,
+        c->vertex_ring, c->vertex_ring_size, c->fragment_ring, c->fragment_ring_size);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmDestroyContext) { ret(ctx, SCE_OK); }
+
+VT_HLE(sceGxmGetRenderTargetMemSize) {
+    if (!arg(ctx, 1)) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    wr32(arg(ctx, 1), 0x10000);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmCreateRenderTarget) {
+    // (const SceGxmRenderTargetParams *params, SceGxmRenderTarget **renderTarget)
+    if (!arg(ctx, 1)) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    const uint32_t h = new_object(0x40, "gxm:render-target");
+    std::memcpy(ptr<uint8_t>(h), ptr<uint8_t>(arg(ctx, 0)), 0x14); // flags, largura/altura, regiões...
+    wr32(arg(ctx, 1), h);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmDestroyRenderTarget) { ret(ctx, SCE_OK); }
+VT_HLE(sceGxmSyncObjectCreate) {
+    if (!arg(ctx, 0)) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    wr32(arg(ctx, 0), new_object(0x10, "gxm:sync"));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmSyncObjectDestroy) { ret(ctx, SCE_OK); }
+
+// Superfícies: o layout de SceGxmColorSurface é privado do sistema; guardamos os parâmetros nele
+// mesmo (o jogo não lê de volta), no nosso formato.
+VT_HLE(sceGxmColorSurfaceInit) {
+    // (surface, colorFormat, surfaceType, scaleMode, outputRegisterSize, width, height, strideInPixels, data)
+    const uint32_t s = arg(ctx, 0);
+    if (!s) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    std::memset(ptr<uint8_t>(s), 0, 0x30);
+    wr32(s + 0, arg(ctx, 1));  // formato
+    wr32(s + 4, arg(ctx, 2));  // tipo (linear/tiled/swizzled)
+    wr32(s + 8, arg(ctx, 5));  // largura
+    wr32(s + 12, arg(ctx, 6)); // altura
+    wr32(s + 16, arg(ctx, 7)); // stride em pixels
+    wr32(s + 20, arg(ctx, 8)); // dados
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmDepthStencilSurfaceInit) {
+    // (surface, depthStencilFormat, surfaceType, strideInSamples, depthData, stencilData)
+    const uint32_t s = arg(ctx, 0);
+    if (!s) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    std::memset(ptr<uint8_t>(s), 0, 0x18);
+    wr32(s + 0, arg(ctx, 1));
+    wr32(s + 4, arg(ctx, 3));
+    wr32(s + 8, arg(ctx, 4));
+    wr32(s + 12, arg(ctx, 5));
+    ret(ctx, SCE_OK);
+}
+static std::set<uint32_t> g_force_load; // superfícies de profundidade com "force load" ligado
+VT_HLE(sceGxmDepthStencilSurfaceSetForceLoadMode) {
+    const std::lock_guard<std::mutex> lock(g_gxm_mutex);
+    if (arg(ctx, 1)) g_force_load.insert(arg(ctx, 0)); else g_force_load.erase(arg(ctx, 0));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmDepthStencilSurfaceSetForceStoreMode) { ret(ctx, SCE_OK); }
+
+// ============================================================ shader patcher
+VT_HLE(sceGxmShaderPatcherCreate) {
+    // (const SceGxmShaderPatcherParams *params, SceGxmShaderPatcher **shaderPatcher)
+    if (!arg(ctx, 1)) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    wr32(arg(ctx, 1), new_object(0x40, "gxm:shader-patcher"));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmShaderPatcherDestroy) { ret(ctx, SCE_OK); }
+// diagnóstico de pós-efeitos (VITART_GXP_NOMES): programas com parâmetros de contorno/DOF/brilho/desfoque e
+// quantos desenhos cada um teve
+static std::mutex g_gxp_pos_m;
+static std::map<uint32_t, std::string> g_gxp_pos;   // GXP -> rótulo (as palavras que casaram)
+static std::map<uint32_t, uint64_t> g_gxp_pos_desenhos;
+static std::atomic<uint64_t> g_draw_count{0};
+uint64_t gxm_draw_count() { return g_draw_count.load(std::memory_order_relaxed); }
+VT_HLE(sceGxmShaderPatcherRegisterProgram) {
+    // (patcher, const SceGxmProgram *programHeader, SceGxmShaderPatcherId *programId)
+    const uint32_t prog = arg(ctx, 1);
+    if (!prog || !arg(ctx, 2)) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    if (rd32(prog) != 0x00505847u) // "GXP\0"
+        logf("vitart: RegisterProgram: 0x%08x não começa com GXP", prog);
+    // VITART_GXP_NOMES=1 (diagnóstico): nomes de parâmetros de cada programa novo; os de pós-efeito (contorno,
+    // DOF, brilho, desfoque) vão ao log, para saber se o jogo carrega esses shaders no Vita
+    if (static const bool gn = getenv("VITART_GXP_NOMES") != nullptr; gn && rd32(prog) == 0x00505847u) {
+        static std::set<uint32_t> vistos;
+        static std::mutex m;
+        std::lock_guard<std::mutex> lk(m);
+        const uint32_t tam = std::min<uint32_t>(rd32(prog + 8), 1u << 20);
+        if (vistos.insert(prog ^ tam).second) {
+            const char *b = ptr<char>(prog);
+            std::string nomes, atual;
+            bool interessa = false;
+            for (uint32_t i = 0; i < tam; i++) {
+                const char ch = b[i];
+                if (std::isalnum((unsigned char)ch) || ch == '_' || ch == '.') { atual += ch; continue; }
+                if (atual.size() >= 4 && ch == 0) {
+                    nomes += atual + " ";
+                    std::string l = atual;
+                    for (char &x : l) x = (char)std::tolower((unsigned char)x);
+                    for (const char *k : {"edge", "dof", "glare", "blur", "gauss", "focus", "motion", "lum", "toon"})
+                        if (l.find(k) != std::string::npos && l.find("glarecoeff") == std::string::npos) {
+                            interessa = true;
+                            std::lock_guard<std::mutex> lp(g_gxp_pos_m);
+                            std::string &r = g_gxp_pos[prog];
+                            if (r.find(atual) == std::string::npos) r += atual + " ";
+                        }
+                }
+                atual.clear();
+            }
+            logf("vitart: gxp %08x (%u B)%s: %s", prog, tam, interessa ? " [PÓS-EFEITO]" : "", nomes.c_str());
+        }
+    }
+    // O jogo registra o mesmo programa várias vezes: um id por programa basta.
+    bool fresh = false;
+    const std::string identity=spv_name(prog);
+    {
+        const std::lock_guard<std::mutex> lock(g_gxm_mutex);
+        uint32_t &id = g_id_of_program[prog];
+        auto& previous=g_registered_shader_names[prog];
+        if(id && previous!=identity) {
+            logf("vitart: SHADER_ADDRESS_REUSED addr=%08x old=%s new=%s",prog,previous.c_str(),identity.c_str());
+            id=0;
+        }
+        previous=identity;
+        if (!id) {
+            id = new_object(0x10, "gxm:program-id");
+            g_program_ids[id] = prog;
+            fresh = true;
+        }
+        wr32(id, prog);
+        wr32(arg(ctx, 2), id);
+    }
+    // SPIR-V carregado no registro (no carregamento da fase, não no 1º desenho); sem cache, o .gxp vai
+    // para spv/miss já aqui, então uma passagem pelo boot colhe o conjunto inteiro de shaders.
+    if (fresh && vk_on()) {
+        const std::lock_guard<std::mutex> lock(g_vk_mutex);
+        g_spv.erase(prog);
+        g_spv_pbr.erase(prog);
+        g_cube_mask.erase(prog);
+        g_used_mask.erase(prog);
+        spv_of(prog);
+    }
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmShaderPatcherUnregisterProgram) { ret(ctx, SCE_OK); }
+VT_HLE(sceGxmShaderPatcherGetProgramFromId) {
+    const uint32_t id = arg(ctx, 0);
+    ret(ctx, id ? rd32(id) : 0);
+}
+VT_HLE(sceGxmShaderPatcherCreateVertexProgram) {
+    // (patcher, programId, attributes, attributeCount, streams, streamCount, SceGxmVertexProgram **out)
+    const uint32_t id = arg(ctx, 1), out = arg(ctx, 6);
+    if (!id || !out) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    // Como o patcher real: a mesma combinação devolve o mesmo programa (o jogo pede a cada uso, então
+    // a chave é montada direto da memória do guest e o objeto só é criado na falta).
+    const uint32_t program = rd32(id), attr_count = arg(ctx, 3), stream_count = arg(ctx, 5);
+    thread_local std::string key;
+    key.assign(reinterpret_cast<const char *>(&id), 4);
+    if (arg(ctx, 2)) key.append(ptr<char>(arg(ctx, 2)), 8 * attr_count);
+    key.push_back('|');
+    if (arg(ctx, 4)) key.append(ptr<char>(arg(ctx, 4)), 4 * stream_count);
+    const std::lock_guard<std::mutex> lock(g_gxm_mutex);
+    uint32_t &h = g_vprog_cache[key];
+    if (!h) {
+        auto vp = std::make_shared<VertexProgram>();
+        vp->program = program;
+        vp->attr_count = attr_count;
+        vp->stream_count = stream_count;
+        if (arg(ctx, 2)) vp->attributes.assign(ptr<uint8_t>(arg(ctx, 2)), ptr<uint8_t>(arg(ctx, 2)) + 8 * attr_count);
+        if (arg(ctx, 4)) vp->streams.assign(ptr<uint8_t>(arg(ctx, 4)), ptr<uint8_t>(arg(ctx, 4)) + 4 * stream_count);
+        h = new_object(0x20, "gxm:vertex-program");
+        wr32(h, vp->program);
+        g_vprogs[h] = vp;
+    }
+    wr32(out, h);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmShaderPatcherCreateFragmentProgram) {
+    // (patcher, programId, outputFormat, multisampleMode, blendInfo, vertexProgram, SceGxmFragmentProgram **out)
+    const uint32_t id = arg(ctx, 1), out = arg(ctx, 6);
+    if (!id || !out) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    const uint32_t f[4] = {rd32(id), arg(ctx, 2), arg(ctx, 3), arg(ctx, 5) ? rd32(arg(ctx, 5)) : 0};
+    thread_local std::string key;
+    key.assign(reinterpret_cast<const char *>(&id), sizeof id);
+    key.append(reinterpret_cast<const char *>(f), sizeof f);
+    if (arg(ctx, 4)) key.append(ptr<char>(arg(ctx, 4)), 4); // SceGxmBlendInfo: 4 bytes
+    const std::lock_guard<std::mutex> lock(g_gxm_mutex);
+    uint32_t &h = g_fprog_cache[key];
+    if (!h) {
+        auto fp = std::make_shared<FragmentProgram>();
+        fp->program = f[0];
+        fp->output_format = f[1];
+        fp->msaa = f[2];
+        if (arg(ctx, 4)) fp->blend.assign(ptr<uint8_t>(arg(ctx, 4)), ptr<uint8_t>(arg(ctx, 4)) + 4);
+        fp->vertex_program = f[3];
+        h = new_object(0x20, "gxm:fragment-program");
+        wr32(h, fp->program);
+        g_fprogs[h] = fp;
+    }
+    wr32(out, h);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmShaderPatcherReleaseVertexProgram) { ret(ctx, SCE_OK); }
+VT_HLE(sceGxmShaderPatcherReleaseFragmentProgram) { ret(ctx, SCE_OK); }
+
+// ============================================== consultas ao binário GXP
+// Cabeçalho: +0x24 parameter_count, +0x28 parameters_offset (relativo ao próprio campo),
+// +0x64 default_uniform_buffer_count (em palavras de 4 bytes). Parâmetro (16 bytes): +0 name_offset
+// (relativo ao parâmetro), +4 categoria:4 tipo:4 componentes:4 contêiner:4, +6 semântica,
+// +7 índice de semântica, +8 tamanho do array, +12 índice de recurso.
+static uint32_t gxp_param(uint32_t prog, uint32_t i) { return prog + 0x28 + rd32(prog + 0x28) + 16 * i; }
+
+VT_HLE(sceGxmProgramGetParameterCount) { ret(ctx, arg(ctx, 0) ? rd32(arg(ctx, 0) + 0x24) : 0); }
+VT_HLE(sceGxmProgramGetParameter) {
+    const uint32_t prog = arg(ctx, 0), i = arg(ctx, 1);
+    ret(ctx, (prog && i < rd32(prog + 0x24)) ? gxp_param(prog, i) : 0);
+}
+VT_HLE(sceGxmProgramFindParameterByName) {
+    const uint32_t prog = arg(ctx, 0);
+    const char *name = gstr(arg(ctx, 1));
+    if (!prog) return ret(ctx, 0);
+    const uint32_t n = rd32(prog + 0x24);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t p = gxp_param(prog, i);
+        if (std::strcmp(gstr(p + rd32(p)), name) == 0)
+            return ret(ctx, p);
+    }
+    ret(ctx, 0);
+}
+// (programa, semântica, índice): só atributos (categoria 0) têm semântica. O SFxT usa; o GoW não.
+VT_HLE(_sceGxmProgramFindParameterBySemantic) {
+    const uint32_t prog = arg(ctx, 0), sem = arg(ctx, 1), idx = arg(ctx, 2);
+    if (!prog) return ret(ctx, 0);
+    const uint32_t n = rd32(prog + 0x24);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t p = gxp_param(prog, i);
+        const uint8_t *b = ptr<uint8_t>(p);
+        if ((b[4] & 0xF) == 0 && b[6] == sem && (b[7] & 0xF) == idx)
+            return ret(ctx, p);
+    }
+    ret(ctx, 0);
+}
+VT_HLE(sceGxmProgramParameterGetName) { ret(ctx, arg(ctx, 0) ? arg(ctx, 0) + rd32(arg(ctx, 0)) : 0); }
+VT_HLE(sceGxmProgramParameterGetCategory) { ret(ctx, ptr<uint8_t>(arg(ctx, 0))[4] & 0xF); }
+VT_HLE(sceGxmProgramParameterGetType) { ret(ctx, ptr<uint8_t>(arg(ctx, 0))[4] >> 4); }
+VT_HLE(sceGxmProgramParameterGetComponentCount) { ret(ctx, ptr<uint8_t>(arg(ctx, 0))[5] & 0xF); }
+VT_HLE(sceGxmProgramParameterGetContainerIndex) { ret(ctx, ptr<uint8_t>(arg(ctx, 0))[5] >> 4); }
+VT_HLE(sceGxmProgramParameterGetSemantic) { ret(ctx, ptr<uint8_t>(arg(ctx, 0))[6]); }
+VT_HLE(sceGxmProgramParameterGetSemanticIndex) { ret(ctx, ptr<uint8_t>(arg(ctx, 0))[7] & 0xF); }
+VT_HLE(sceGxmProgramParameterGetArraySize) { ret(ctx, rd32(arg(ctx, 0) + 8)); }
+VT_HLE(sceGxmProgramParameterGetResourceIndex) { ret(ctx, rd32(arg(ctx, 0) + 12)); }
+
+// ================================================================= texturas
+// Bitfields de SceGxmTexture (vita-headers/psp2/gxm.h), palavra a palavra.
+namespace tex {
+inline uint32_t &w(uint32_t t, int k) { return *ptr<uint32_t>(t + 4 * k); }
+inline uint32_t get(uint32_t v, int lo, int n) { return (v >> lo) & ((1u << n) - 1); }
+inline void set(uint32_t &v, int lo, int n, uint32_t x) { const uint32_t m = ((1u << n) - 1) << lo; v = (v & ~m) | ((x << lo) & m); }
+inline uint32_t type(uint32_t t) { return get(w(t, 1), 29, 3) << 29; }
+inline bool pot_dims(uint32_t ty) { return ty == 0x00000000u || ty == 0x40000000u; } // SWIZZLED, CUBE
+inline int bit_width(uint32_t x) { int n = 0; while (x) { n++; x >>= 1; } return n; }
+} // namespace tex
+
+static uint32_t texture_init(arc_ctx *ctx, uint32_t ty) {
+    // (texture, data, texFormat, width, height, mipCount)
+    using namespace tex;
+    const uint32_t t = arg(ctx, 0), data = arg(ctx, 1), fmt = arg(ctx, 2), wd = arg(ctx, 3), ht = arg(ctx, 4), mips = arg(ctx, 5);
+    if (!t) return GXM_ERROR_INVALID_POINTER;
+    if (wd == 0 || ht == 0 || wd > 4096 || ht > 4096 || mips > 13) return GXM_ERROR_INVALID_VALUE;
+    std::memset(ptr<uint8_t>(t), 0, 16);
+    uint32_t &w0 = w(t, 0), &w1 = w(t, 1), &w2 = w(t, 2), &w3 = w(t, 3);
+    set(w0, 17, 4, std::min<uint32_t>(15, mips ? mips - 1 : 0)); // mip_count
+    set(w0, 21, 6, 31);                                          // lod_bias neutro
+    set(w0, 31, 1, fmt >> 31);                                   // format0
+    set(w0, 3, 3, 1);                                            // v: CLAMP
+    set(w0, 6, 3, 1);                                            // u: CLAMP
+    if (pot_dims(ty)) {
+        set(w1, 0, 4, bit_width(ht) - 1);
+        set(w1, 16, 4, bit_width(wd) - 1);
+    } else {
+        set(w1, 0, 12, ht - 1);
+        set(w1, 12, 12, wd - 1);
+    }
+    set(w1, 24, 5, (fmt >> 24) & 0x1F);
+    set(w1, 29, 3, ty >> 29);
+    w2 = data & ~3u;
+    set(w3, 28, 3, (fmt >> 12) & 7);
+    set(w3, 31, 1, 1); // normalize
+    return SCE_OK;
+}
+VT_HLE(sceGxmTextureInitSwizzled) { ret(ctx, texture_init(ctx, 0x00000000u)); }
+VT_HLE(sceGxmTextureInitSwizzledArbitrary) { ret(ctx, texture_init(ctx, 0xA0000000u)); }
+VT_HLE(sceGxmTextureInitLinear) { ret(ctx, texture_init(ctx, 0x60000000u)); }
+VT_HLE(sceGxmTextureInitTiled) { ret(ctx, texture_init(ctx, 0x80000000u)); }
+VT_HLE(sceGxmTextureInitCube) { ret(ctx, texture_init(ctx, 0x40000000u)); }
+VT_HLE(sceGxmTextureInitCubeArbitrary) { ret(ctx, texture_init(ctx, 0xE0000000u)); }
+VT_HLE(sceGxmTextureInitLinearStrided) {
+    // (texture, data, texFormat, width, height, byteStride): o stride ocupa os campos de mip/filtro.
+    using namespace tex;
+    const uint32_t t = arg(ctx, 0), data = arg(ctx, 1), fmt = arg(ctx, 2), wd = arg(ctx, 3), ht = arg(ctx, 4), stride = arg(ctx, 5);
+    if (!t) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    if (wd == 0 || ht == 0 || wd > 4096 || ht > 4096 || (stride & 3) || stride < 4 || stride > 131072)
+        return ret(ctx, GXM_ERROR_INVALID_VALUE);
+    std::memset(ptr<uint8_t>(t), 0, 16);
+    uint32_t &w0 = w(t, 0), &w1 = w(t, 1), &w2 = w(t, 2), &w3 = w(t, 3);
+    const uint32_t sc = (stride >> 2) - 1;
+    set(w0, 9, 1, sc & 1);
+    set(w0, 10, 2, (sc >> 1) & 3);
+    set(w0, 17, 4, (sc >> 3) & 0xF);
+    set(w0, 21, 6, (sc >> 7) & 0x3F);
+    set(w0, 31, 1, fmt >> 31);
+    set(w0, 3, 3, 1);
+    set(w0, 6, 3, 1);
+    set(w1, 0, 12, ht - 1);
+    set(w1, 12, 12, wd - 1);
+    set(w1, 24, 5, (fmt >> 24) & 0x1F);
+    set(w1, 29, 3, 0xC0000000u >> 29);
+    w2 = data & ~3u;
+    set(w3, 28, 3, (fmt >> 12) & 7);
+    set(w3, 31, 1, 1);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmTextureGetFormat) {
+    using namespace tex;
+    const uint32_t t = arg(ctx, 0);
+    ret(ctx, (get(w(t, 0), 31, 1) << 31) | (get(w(t, 1), 24, 5) << 24) | (get(w(t, 3), 28, 3) << 12));
+}
+VT_HLE(sceGxmTextureGetType) { ret(ctx, tex::type(arg(ctx, 0))); }
+VT_HLE(sceGxmTextureGetWidth) {
+    using namespace tex;
+    const uint32_t t = arg(ctx, 0);
+    ret(ctx, pot_dims(type(t)) ? 1u << get(w(t, 1), 16, 4) : get(w(t, 1), 12, 12) + 1);
+}
+VT_HLE(sceGxmTextureGetHeight) {
+    using namespace tex;
+    const uint32_t t = arg(ctx, 0);
+    ret(ctx, pot_dims(type(t)) ? 1u << get(w(t, 1), 0, 4) : get(w(t, 1), 0, 12) + 1);
+}
+VT_HLE(sceGxmTextureGetStride) {
+    using namespace tex;
+    const uint32_t t = arg(ctx, 0);
+    if (type(t) != 0xC0000000u) return ret(ctx, 0);
+    const uint32_t w0 = w(t, 0);
+    const uint32_t sc = get(w0, 9, 1) | (get(w0, 10, 2) << 1) | (get(w0, 17, 4) << 3) | (get(w0, 21, 6) << 7);
+    ret(ctx, (sc + 1) << 2);
+}
+VT_HLE(sceGxmTextureGetMipmapCount) {
+    using namespace tex;
+    const uint32_t t = arg(ctx, 0);
+    ret(ctx, type(t) == 0xC0000000u ? 0 : get(w(t, 0), 17, 4) + 1);
+}
+VT_HLE(sceGxmTextureGetPalette) { ret(ctx, tex::get(tex::w(arg(ctx, 0), 3), 0, 26) << 6); }
+VT_HLE(sceGxmTextureSetPalette) {
+    tex::set(tex::w(arg(ctx, 0), 3), 0, 26, arg(ctx, 1) >> 6);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmTextureSetMinFilter) {
+    if (tex::type(arg(ctx, 0)) != 0xC0000000u) tex::set(tex::w(arg(ctx, 0), 0), 10, 2, arg(ctx, 1));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmTextureSetMagFilter) {
+    tex::set(tex::w(arg(ctx, 0), 0), 12, 2, arg(ctx, 1));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmTextureSetUAddrMode) {
+    tex::set(tex::w(arg(ctx, 0), 0), 6, 3, arg(ctx, 1));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmTextureSetVAddrMode) {
+    tex::set(tex::w(arg(ctx, 0), 0), 3, 3, arg(ctx, 1));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmTextureSetMipFilter) {
+    if (tex::type(arg(ctx, 0)) != 0xC0000000u) tex::set(tex::w(arg(ctx, 0), 0), 9, 1, arg(ctx, 1) ? 1 : 0);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmTextureSetMipmapCount) {
+    // mip_count guarda níveis - 1 (até 13 níveis).
+    const uint32_t n = arg(ctx, 1);
+    if (n > 13) return ret(ctx, GXM_ERROR_INVALID_VALUE);
+    if (tex::type(arg(ctx, 0)) != 0xC0000000u) tex::set(tex::w(arg(ctx, 0), 0), 17, 4, n ? n - 1 : 0);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmTextureSetLodMin) {
+    // lod_min: 2 bits baixos na palavra 2 (bits 0..1), 2 altos na palavra 3 (bits 26..27).
+    const uint32_t v = arg(ctx, 1);
+    if (tex::type(arg(ctx, 0)) != 0xC0000000u) {
+        tex::set(tex::w(arg(ctx, 0), 2), 0, 2, v & 3);
+        tex::set(tex::w(arg(ctx, 0), 3), 26, 2, v >> 2);
+    }
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmTextureSetLodBias) {
+    if (tex::type(arg(ctx, 0)) != 0xC0000000u) tex::set(tex::w(arg(ctx, 0), 0), 21, 6, arg(ctx, 1));
+    ret(ctx, SCE_OK);
+}
+
+// ============================================================= cenas e desenho
+VT_HLE(sceGxmBeginScene) {
+    // (context, flags, renderTarget, validRegion, vertexSyncObject, fragmentSyncObject, colorSurface, depthStencil)
+    auto c = context_of(arg(ctx, 0));
+    if (!c) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    c->in_scene = true;
+    c->scene = Scene{ arg(ctx, 2), arg(ctx, 6), arg(ctx, 7), {} };
+    c->pular = pulo_decide(arg(ctx, 6) ? arg(ctx, 6) : arg(ctx, 7));
+    if (c->pular) return ret(ctx, SCE_OK);
+    if (vk_on() && arg(ctx, 6)) {
+        bool load;
+        {
+            const std::lock_guard<std::mutex> lock(g_gxm_mutex);
+            load = g_force_load.count(arg(ctx, 7)) != 0;
+        }
+        if (!load) gvk::begin_scene(rd32(arg(ctx, 6) + 20));
+    } else if (vk_on() && arg(ctx, 7) && arg(ctx, 2)) {
+        if (census()) g_census["cena só de profundidade"]++;
+        gvk::begin_scene(rd32(arg(ctx, 7) + 8));
+    }
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmEndScene) {
+    // (context, const SceGxmNotification *vertexNotification, const SceGxmNotification *fragmentNotification)
+    auto c = context_of(arg(ctx, 0));
+    if (!c) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    c->in_scene = false;
+    g_scenes++;
+    // Fragment notifications must not publish completion before the host GPU
+    // finishes the recorded scene. Only wait for scenes that actually signal.
+    static const bool sync_notify=getenv("VITART_GXM_SYNC_NOTIFY") && *getenv("VITART_GXM_SYNC_NOTIFY")=='1';
+    if(sync_notify && !c->pular && arg(ctx,2) && rd32(arg(ctx,2)) && vk_on()) {
+        gvk::end_frame();
+        static std::atomic<unsigned> n{0};
+        if(n.fetch_add(1)<8)logf("vitart: GXM_FRAGMENT_NOTIFY_SYNC");
+    }
+    for (int k = 1; k <= 2; k++)
+        if (const uint32_t n = arg(ctx, k))
+            if (const uint32_t addr = rd32(n))
+                __atomic_store_n(ptr<uint32_t>(addr), rd32(n + 4), __ATOMIC_RELEASE);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmDisplayQueueAddEntry) {
+    g_present_any++;
+    // (oldBuffer, newBuffer, const void *callbackData)
+    if (dumping()) dump_write(arg(ctx, 1));
+    g_submitted++;
+    // F9: captura o próximo quadro em capturas/quadro_N (desenhos, texturas, memória e os alvos que o renderizador
+    // conhece), para achar defeito de imagem fora do jogo
+    if (gvk::win::take_capture() && !dumping()) {
+        g_dump_frame = g_submitted.load() + 1;
+        g_dump_dir = "capturas/quadro_" + std::to_string(g_dump_frame);
+        g_dump_textures.clear();
+        std::filesystem::create_directories(g_dump_dir);
+        if (FILE *f = fopen((g_dump_dir + "/alvos.txt").c_str(), "w")) {
+            for (uint32_t t : gvk::targets()) fprintf(f, "%08x\n", t);
+            fclose(f);
+        }
+        logf("vitart: F9: capturando o quadro %u em %s", g_dump_frame, g_dump_dir.c_str());
+    }
+    DisplayEntry e;
+    e.pular = quadro_pulado(g_submitted.load());
+    if (arg(ctx, 2) && g_display_data_size)
+        e.data.assign(ptr<uint8_t>(arg(ctx, 2)), ptr<uint8_t>(arg(ctx, 2)) + g_display_data_size);
+    std::unique_lock<std::mutex> lock(g_dq_mutex);
+    g_dq_cv.wait(lock, [] { return g_dq.size() < g_display_max_pending; });
+    g_dq.push_back(std::move(e));
+    lock.unlock();
+    g_dq_cv.notify_all();
+    ret(ctx, SCE_OK);
+}
+
+VT_HLE(sceGxmSetVertexProgram) { if (auto c = context_of(arg(ctx, 0))) c->vprog = arg(ctx, 1); }
+VT_HLE(sceGxmSetFragmentProgram) { if (auto c = context_of(arg(ctx, 0))) c->fprog = arg(ctx, 1); }
+VT_HLE(sceGxmSetVertexStream) {
+    auto c = context_of(arg(ctx, 0));
+    if (c && arg(ctx, 1) < 16) c->streams[arg(ctx, 1)] = arg(ctx, 2);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmSetFragmentTexture) {
+    auto c = context_of(arg(ctx, 0));
+    if (c && arg(ctx, 1) < 16) c->textures[arg(ctx, 1)] = arg(ctx, 2);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmDraw) {
+    // (context, primType, indexType, indexData, indexCount)
+    auto c = context_of(arg(ctx, 0));
+    if (!c) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    g_draws++;
+    if (dumping()) {
+        for (uint32_t t : c->textures) dump_texture(t);
+        dump_draw(*c, arg(ctx, 1), arg(ctx, 2), arg(ctx, 3), arg(ctx, 4));
+    }
+    if (vk_on()) vk_draw(*c, arg(ctx, 1), arg(ctx, 2), arg(ctx, 3), arg(ctx, 4));
+    if (c->in_scene && c->scene.draws.size() < 100000)
+        c->scene.draws.push_back(DrawCall{ arg(ctx, 1), arg(ctx, 2), arg(ctx, 3), arg(ctx, 4), c->vprog, c->fprog });
+        g_draw_count.fetch_add(1, std::memory_order_relaxed);
+        // VITART_UNIFORM_LOG=nome1,nome2 (diagnóstico): valor, no desenho, de uniforms do buffer padrão (o jogo escreve os
+        // dos shaders 3D direto no buffer reservado, sem sceGxmSetUniformDataF)
+        if (static const char *ul = getenv("VITART_UNIFORM_LOG"); ul && ul[0] != '*') {
+            for (int lado = 0; lado < 2; lado++) {
+                const uint32_t h = lado ? c->fprog : c->vprog, ub = lado ? c->funiform : c->vuniform;
+                if (!h || !ub) continue;
+                const uint32_t prog = rd32(h);
+                if (rd32(prog) != 0x00505847u) continue;
+                const uint32_t np = rd32(prog + 0x24);
+                for (uint32_t i = 0; i < np && i < 256; i++) {
+                    const uint32_t pa = prog + 0x28 + rd32(prog + 0x28) + 16 * i;
+                    if ((ptr<uint8_t>(pa)[4] & 0xF) != 1) continue; // só uniforms
+                    const char *nome = ptr<char>(pa + rd32(pa));
+                    const size_t ln = std::strlen(nome);
+                    bool quer = false;
+                    for (const char *q = std::strstr(ul, nome); q && !quer; q = std::strstr(q + 1, nome))
+                        quer = (q == ul || q[-1] == ',') && (q[ln] == 0 || q[ln] == ',');
+                    if (!quer) continue;
+                    const uint32_t comps = std::max<uint32_t>(1, ptr<uint8_t>(pa)[5] & 0xF), res = rd32(pa + 12);
+                    std::string v = std::string(nome) + " (GXP " + std::to_string(prog) + "):";
+                    for (uint32_t k = 0; k < comps && k < 4; k++) {
+                        float f;
+                        const uint32_t w = rd32(ub + 4 * (res + k));
+                        std::memcpy(&f, &w, 4);
+                        char b2[24];
+                        std::snprintf(b2, sizeof b2, " %g", f);
+                        v += b2;
+                    }
+                    static std::mutex m;
+                    static std::set<std::string> vistos;
+                    std::lock_guard<std::mutex> lk(m);                    if (vistos.size() < 300 && vistos.insert(v).second) logf("vitart: uniform no desenho %s", v.c_str());
+                }
+            }
+        }
+        if (static const bool gn = getenv("VITART_GXP_NOMES") != nullptr; gn) {
+            std::lock_guard<std::mutex> lp(g_gxp_pos_m);
+            static uint64_t total = 0, com_gxp = 0;
+            total++;
+            for (uint32_t h : {c->vprog, c->fprog}) {
+                if (h && rd32(rd32(h)) == 0x00505847u) com_gxp++; // controle: o handle aponta para um GXP?
+                if (h && g_gxp_pos.count(rd32(h))) g_gxp_pos_desenhos[rd32(h)]++;
+            }
+            if ((total & 0xFFFFF) == 1) logf("vitart: pós-efeitos (controle): %zu programas marcados; %llu de %llu handles apontam para GXP",
+                                             g_gxp_pos.size(), (unsigned long long)com_gxp, (unsigned long long)(2 * total));
+            static uint32_t ultimo = 0;
+            const uint32_t q = present_count();
+            if (q / 600 != ultimo / 600) {
+                ultimo = q;
+                std::string t;
+                for (auto &[pg, n] : g_gxp_pos_desenhos) t += " " + std::to_string(n) + "x[" + g_gxp_pos[pg] + "]";
+                logf("vitart: pós-efeitos desenhados até o quadro %u:%s", q, t.empty() ? " nenhum" : t.c_str());
+            }
+        }
+    ret(ctx, SCE_OK);
+}
+
+// Reserva no anel do contexto o default uniform buffer do programa ativo.
+static uint32_t reserve_uniforms(uint32_t &ring, uint32_t &size, uint32_t &pos, uint32_t prog_handle) {
+    const uint32_t prog = prog_handle ? rd32(prog_handle) : 0;
+    const uint32_t bytes = prog ? rd32(prog + 0x64) * 4 : 0;
+    const uint32_t need = (bytes + 15) & ~15u;
+    if (!ring || !size) return 0;
+    if (pos + need > size) pos = 0;
+    const uint32_t a = ring + pos;
+    pos += need ? need : 16;
+    return a;
+}
+VT_HLE(sceGxmReserveVertexDefaultUniformBuffer) {
+    auto c = context_of(arg(ctx, 0));
+    if (!c || !arg(ctx, 1)) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    c->vuniform = reserve_uniforms(c->vertex_ring, c->vertex_ring_size, c->vertex_ring_pos, c->vprog);
+    wr32(arg(ctx, 1), c->vuniform);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmReserveFragmentDefaultUniformBuffer) {
+    auto c = context_of(arg(ctx, 0));
+    if (!c || !arg(ctx, 1)) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    c->funiform = reserve_uniforms(c->fragment_ring, c->fragment_ring_size, c->fragment_ring_pos, c->fprog);
+    wr32(arg(ctx, 1), c->funiform);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmSetUniformDataF) {
+    // (uniformBuffer, parameter, componentOffset, componentCount, const float *sourceData)
+    const uint32_t buf = arg(ctx, 0), param = arg(ctx, 1), off = arg(ctx, 2), n = arg(ctx, 3), src = arg(ctx, 4);
+    if (!buf || !param || !src) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    const uint32_t comps = *ptr<uint8_t>(param + 5) & 15, type = *ptr<uint8_t>(param + 4) >> 4, array = rd32(param + 8);
+    if (std::strcmp(gstr(param + rd32(param)), "Joint") == 0) {
+        static uint32_t joint_writes = 0;
+        if (joint_writes++ < 100) {
+            uint32_t nan_src = 0;
+            for (uint32_t k = 0; k < n; ++k) { const uint32_t raw = rd32(src + 4 * k); if ((raw & 0x7f800000u) == 0x7f800000u && (raw & 0x007fffffu)) ++nan_src; }
+            const uint32_t first = n ? rd32(src) : 0, last = n ? rd32(src + 4 * (n - 1)) : 0;
+            logf("vitart: JOINT_WRITE buf=%08x param=%08x res=%u arr=%u comps=%u off=%u n=%u src=%08x nan=%u first=%08x last=%08x lr=%08x", buf, param, rd32(param + 12), array, comps, off, n, src, nan_src, first, last, ctx->r[14]);
+        }
+    }
+    // VITART_UNIFORM_LOG=nome1,nome2 (diagnóstico): valores distintos que o jogo grava nesses parâmetros
+    if (static const char *ul = getenv("VITART_UNIFORM_LOG"); ul) {
+        const char *nome = ptr<char>(param + rd32(param));
+        const size_t ln = std::strlen(nome);
+        if (ul[0] == '*') { // todos os nomes (uma vez cada)
+            static std::mutex mn;
+            static std::set<std::string> nomes;
+            std::lock_guard<std::mutex> lk(mn);
+            if (nomes.size() < 400 && nomes.insert(nome).second)
+                logf("vitart: uniform (nome) '%s' param 0x%08x off %u n %u", nome, param, off, n);
+        }
+        for (const char *q = std::strstr(ul, nome); q; q = std::strstr(q + 1, nome))
+            if ((q == ul || q[-1] == ',') && (q[ln] == 0 || q[ln] == ',')) {
+                static std::mutex m;
+                static std::set<std::string> vistos;
+                std::string v = std::string(nome) + " off " + std::to_string(off) + ":";
+                for (uint32_t k = 0; k < n && k < 8; k++) {
+                    float f;
+                    const uint32_t w = rd32(src + 4 * k);
+                    std::memcpy(&f, &w, 4);
+                    char b2[24];
+                    std::snprintf(b2, sizeof b2, " %g", f);
+                    v += b2;
+                }
+                std::lock_guard<std::mutex> lk(m);
+                if (vistos.size() < 200 && vistos.insert(v).second) logf("vitart: uniform %s", v.c_str());
+                break;
+            }
+    }
+    if (type == 0 && array > 1 && comps > 1) {
+        // Array de vetores float: cada elemento ocupa comps*4 bytes alinhados a 8 (float3 -> 16), e o
+        // deslocamento conta componentes dentro desses elementos. Copiar contíguo punha o 2º vec3 de
+        // g_LightDir uma palavra antes e o shader lia sobra do anel (manchas no rosto do Kratos).
+        const uint32_t stride = (comps * 4 + 7) & ~7u;
+        for (uint32_t k = 0; k < n; k++) {
+            const uint32_t c = off + k;
+            wr32(buf + 4 * rd32(param + 12) + (c / comps) * stride + (c % comps) * 4, rd32(src + 4 * k));
+        }
+    } else {
+        const uint32_t base = buf + 4 * (rd32(param + 12) + off);
+        std::memcpy(ptr<uint8_t>(base), ptr<uint8_t>(src), 4 * n);
+    }
+    static const bool trace_uniforms = std::getenv("VITART_TRACE_UNIFORMS") != nullptr; // getenv é caro: 1x
+    if (trace_uniforms) {
+        // Diagnóstico: quem envia cada uniform (uma linha por par chamador/nome).
+        static std::mutex mu;
+        static std::set<std::pair<uint32_t, std::string>> seen;
+        const std::string name = gstr(param + rd32(param));
+        const std::lock_guard<std::mutex> lock(mu);
+        if (seen.insert({ ctx->r[14], name }).second) {
+            const float *f = ptr<float>(src);
+            logf("vitart: uniform %s n=%u off=%u src=0x%08x lr=0x%08x primeiros: %g %g %g %g | %g %g %g %g", name.c_str(), n, off,
+                src, ctx->r[14], f[0], f[1], f[2], f[3], n > 15 ? f[12] : 0, n > 15 ? f[13] : 0, n > 15 ? f[14] : 0, n > 15 ? f[15] : 0);
+        }
+    }
+    ret(ctx, SCE_OK);
+}
+
+// Desenho pré-computado: o estado vive na memória que o jogo fornece.
+VT_HLE(sceGxmGetPrecomputedDrawSize) { ret(ctx, 0x50); }
+VT_HLE(sceGxmPrecomputedDrawInit) {
+    // SceGxmPrecomputedDraw (0x2c) + bloco auxiliar: 4 parâmetros e 16 streams.
+    const uint32_t state = arg(ctx, 0), mem = arg(ctx, 2);
+    if (!state || !mem) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    std::memset(ptr<uint8_t>(state), 0, 0x2C);
+    std::memset(ptr<uint8_t>(mem), 0, 0x50);
+    wr32(state + 0, arg(ctx, 1));
+    wr32(state + 4, mem);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmPrecomputedDrawSetParams) {
+    // (state, primType, indexType, indexData, indexCount): guardado na memória do estado
+    const uint32_t mem = rd32(arg(ctx, 0) + 4);
+    if (mem) {
+        wr32(mem + 0, arg(ctx, 1));
+        wr32(mem + 4, arg(ctx, 2));
+        wr32(mem + 8, arg(ctx, 3));
+        wr32(mem + 12, arg(ctx, 4));
+    }
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmPrecomputedDrawSetVertexStream) {
+    const uint32_t mem = arg(ctx, 0) ? rd32(arg(ctx, 0) + 4) : 0;
+    if (!mem) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    if (arg(ctx, 1) >= 16) return ret(ctx, GXM_ERROR_INVALID_VALUE);
+    wr32(mem + 16 + 4 * arg(ctx, 1), arg(ctx, 2));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmPrecomputedDrawSetAllVertexStreams) {
+    const uint32_t state = arg(ctx, 0), src = arg(ctx, 1);
+    const uint32_t mem = state ? rd32(state + 4) : 0;
+    if (!mem || !src) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    for (uint32_t i = 0; i < 16; i++) wr32(mem + 16 + 4 * i, rd32(src + 4 * i));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmDrawPrecomputed) {
+    // (context, const SceGxmPrecomputedDraw *state): programa de vértice e streams vêm do estado.
+    g_draws++;
+    const uint32_t st = arg(ctx, 1);
+    if (st && vk_on())
+        if (auto c = context_of(arg(ctx, 0))) {
+            Context tmp = *c;
+            tmp.vprog = rd32(st);
+            const uint32_t mem = rd32(st + 4);
+            for (int i = 0; i < 16; i++) tmp.streams[i] = rd32(mem + 16 + 4 * i);
+            vk_draw(tmp, rd32(mem), rd32(mem + 4), rd32(mem + 8), rd32(mem + 12));
+        }
+    if (st && dumping())
+        if (auto c = context_of(arg(ctx, 0))) {
+            Context tmp = *c;
+            tmp.vprog = rd32(st);
+            const uint32_t mem = rd32(st + 4);
+            for (int i = 0; i < 16; i++) tmp.streams[i] = rd32(mem + 16 + 4 * i);
+            for (uint32_t t : tmp.textures) dump_texture(t);
+            dump_draw(tmp, rd32(mem), rd32(mem + 4), rd32(mem + 8), rd32(mem + 12));
+        }
+    ret(ctx, SCE_OK);
+}
+
+// sceGxmSetViewport recebe seis floats em VFP s0-s5 (AAPCS hard-float), após context em r0.
+VT_HLE(sceGxmSetViewport) {
+    if (auto c = context_of(arg(ctx, 0))) {
+        for (int i = 0; i < 6; i++) {
+            c->viewport_r[i] = 0;
+            c->viewport_s[i] = (uint32_t)(ctx->d[i / 2] >> (32 * (i & 1)));
+        }
+        static std::atomic<uint32_t> n{0};
+        const uint32_t k = n.fetch_add(1);
+        if (k < 16) {
+            float f[6]; std::memcpy(f, c->viewport_s, sizeof f);
+            logf("vitart: SetViewport #%u ctx=%08x x=%.3f/%.3f y=%.3f/%.3f z=%.3f/%.3f", k, arg(ctx, 0),
+                 f[0], f[1], f[2], f[3], f[4], f[5]);
+        }
+    }
+}
+VT_HLE(sceGxmSetDefaultRegionClipAndViewport) {
+    if (auto c = context_of(arg(ctx, 0))) {
+        const float w = (float)arg(ctx, 1)+1.f, h = (float)arg(ctx, 2)+1.f;
+        c->region_clip={0x80000000u,0,0,arg(ctx,1),arg(ctx,2)};
+        const float v[6] = {w * 0.5f, w * 0.5f, h * 0.5f, -h * 0.5f, 0.5f, 0.5f};
+        std::memcpy(c->viewport_s, v, sizeof v);
+        c->viewport_enable = true;
+        static std::atomic<uint32_t> n{0};
+        if (n.fetch_add(1) < 8) logf("vitart: SetDefaultRegionClipAndViewport %ux%u", arg(ctx, 1), arg(ctx, 2));
+    }
+}
+VT_HLE(sceGxmSetCullMode) { if (auto c = context_of(arg(ctx, 0))) c->cull = arg(ctx, 1); }
+VT_HLE(sceGxmSetTwoSidedEnable) { if (auto c = context_of(arg(ctx, 0))) c->two_sided = arg(ctx, 1); }
+VT_HLE(sceGxmSetFrontDepthFunc) { if (auto c = context_of(arg(ctx, 0))) c->depth_func = arg(ctx, 1); }
+VT_HLE(sceGxmSetBackDepthFunc) { if (auto c = context_of(arg(ctx, 0))) c->back_depth_func = arg(ctx, 1); }
+VT_HLE(sceGxmSetFrontDepthWriteEnable) { if (auto c = context_of(arg(ctx, 0))) c->depth_write = arg(ctx, 1); }
+VT_HLE(sceGxmSetBackDepthWriteEnable) { if (auto c = context_of(arg(ctx, 0))) c->back_depth_write = arg(ctx, 1); }
+// (context, func, stencilFail, depthFail, depthPass, compareMask, writeMask): func em bits 25..27, as
+// operações e as funções na mesma ordem do Vulkan.
+static void set_stencil(arc_ctx *ctx, bool front) {
+    auto c = context_of(arg(ctx, 0));
+    if (!c) return;
+    gvk::Stencil &st = front ? c->stencil_front : c->stencil_back;
+    st.func = (uint8_t)((arg(ctx, 1) >> 25) & 7);
+    st.fail = (uint8_t)(arg(ctx, 2) & 7);
+    st.zfail = (uint8_t)(arg(ctx, 3) & 7);
+    st.zpass = (uint8_t)(arg(ctx, 4) & 7);
+    st.cmask = (uint8_t)arg(ctx, 5);
+    st.wmask = (uint8_t)arg(ctx, 6);
+}
+VT_HLE(sceGxmSetFrontStencilFunc) { set_stencil(ctx, true); }
+VT_HLE(sceGxmSetBackStencilFunc) { set_stencil(ctx, false); }
+VT_HLE(sceGxmSetFrontStencilRef) { if (auto c = context_of(arg(ctx, 0))) c->stencil_front.ref = (uint8_t)arg(ctx, 1); }
+VT_HLE(sceGxmSetBackStencilRef) { if (auto c = context_of(arg(ctx, 0))) c->stencil_back.ref = (uint8_t)arg(ctx, 1); }
+VT_HLE(sceGxmSetFrontPolygonMode) {}
+
+// ---- o que o SFxT usa a mais que o GoW
+// Superfície (layout nosso, sceGxmColorSurfaceInit): +0 formato, +20 dados. Profundidade: +0 formato.
+VT_HLE(sceGxmColorSurfaceGetFormat) { ret(ctx, arg(ctx, 0) ? rd32(arg(ctx, 0)) : 0); }
+VT_HLE(sceGxmColorSurfaceGetData) { ret(ctx, arg(ctx, 0) ? rd32(arg(ctx, 0) + 20) : 0); }
+VT_HLE(sceGxmDepthStencilSurfaceGetFormat) { ret(ctx, arg(ctx, 0) ? rd32(arg(ctx, 0)) : 0); }
+VT_HLE(sceGxmTextureGetData) { ret(ctx, arg(ctx, 0) ? (tex::w(arg(ctx, 0), 2) & ~3u) : 0); }
+// "Safe": a mesma coisa, só que o SDK confere se o modo vale para o tipo da textura
+VT_HLE(sceGxmTextureSetUAddrModeSafe) {
+    tex::set(tex::w(arg(ctx, 0), 0), 6, 3, arg(ctx, 1));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmTextureSetVAddrModeSafe) {
+    tex::set(tex::w(arg(ctx, 0), 0), 3, 3, arg(ctx, 1));
+    ret(ctx, SCE_OK);
+}
+// Estados que o renderizador ainda não usa: aceitos sem efeito
+VT_HLE(sceGxmSetFrontVisibilityTestEnable) {}
+VT_HLE(sceGxmSetBackVisibilityTestEnable) {}
+VT_HLE(sceGxmSetFrontDepthBias) {
+    if(auto c=context_of(arg(ctx,0))){c->depth_bias_factor=int32_t(arg(ctx,1));c->depth_bias_units=int32_t(arg(ctx,2));}
+}
+VT_HLE(sceGxmSetBackDepthBias) {
+    if(auto c=context_of(arg(ctx,0))){c->back_depth_bias_factor=int32_t(arg(ctx,1));c->back_depth_bias_units=int32_t(arg(ctx,2));}
+}
+VT_HLE(sceGxmSetFrontFragmentProgramEnable) {}
+VT_HLE(sceGxmSetBackFragmentProgramEnable) {}
+VT_HLE(sceGxmMidSceneFlush) { ret(ctx, SCE_OK); }
+// (renderTarget, SceUID *): o bloco de memória do driver; não existe aqui
+VT_HLE(sceGxmRenderTargetGetDriverMemBlock) {
+    if (arg(ctx, 1)) wr32(arg(ctx, 1), 0xFFFFFFFFu);
+    ret(ctx, SCE_OK);
+}
+
+VT_HLE(sceGxmSetUserMarker) { ret(ctx, SCE_OK); }
+VT_HLE(sceGxmPushUserMarker) { ret(ctx, SCE_OK); }
+VT_HLE(sceGxmPopUserMarker) { ret(ctx, SCE_OK); }
+VT_HLE(sceGxmPadHeartbeat) { ret(ctx, SCE_OK); }
+VT_HLE(sceGxmSetRegionClip) {
+    if(auto c=context_of(arg(ctx,0))){
+        c->region_clip={arg(ctx,1),arg(ctx,2),arg(ctx,3),arg(ctx,4),arg(ctx,5)};
+        static unsigned n=0;
+        if(getenv("VITART_HEADLESS")&&getenv("VITART_REGION_TRACE")&&n++<32)
+            logf("vitart: REGION_CLIP mode=%08x rect=%u,%u..%u,%u",c->region_clip.mode,c->region_clip.x0,c->region_clip.y0,c->region_clip.x1,c->region_clip.y1);
+    }
+}
+VT_HLE(sceGxmSetFrontPointLineWidth) {}
+VT_HLE(sceGxmFinish) {
+    static const bool sync=getenv("VITART_GXM_SYNC_NOTIFY") && *getenv("VITART_GXM_SYNC_NOTIFY")=='1';
+    if(sync && vk_on()) {
+        gvk::end_frame();
+        static std::atomic<unsigned> n{0};
+        if(n.fetch_add(1)<8)logf("vitart: GXM_FINISH_SYNC");
+    }
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmGetNotificationRegion) {
+    // Região de notificações (palavras que a GPU escreve ao terminar): memória do guest zerada.
+    static const uint32_t region = new_object(0x1000, "gxm:notification-region");
+    ret(ctx, region);
+}
+VT_HLE(sceGxmProgramParameterGetIndex) {
+    const uint32_t prog = arg(ctx, 0), param = arg(ctx, 1);
+    ret(ctx, prog && param ? (param - gxp_param(prog, 0)) / 16 : 0);
+}
+// Transferências 2D: o resultado não é desenhado (os alvos vivem na GPU); a notificação é escrita para
+// o jogo não esperar para sempre. Registro do uso para saber se fazem falta.
+static void transfer_notify(uint32_t note, const char *what) {
+    static std::atomic<int> n{0};
+    if (n++ < 4) logf("vitart: %s (sem efeito; notificação 0x%08x)", what, note);
+    if (note && rd32(note)) wr32(rd32(note), rd32(note + 4)); // SceGxmNotification {address, value}
+}
+VT_HLE(sceGxmTransferCopy) { transfer_notify(arg(ctx, 19), "sceGxmTransferCopy"); ret(ctx, SCE_OK); }
+VT_HLE(sceGxmTransferDownscale) { transfer_notify(arg(ctx, 14), "sceGxmTransferDownscale"); ret(ctx, SCE_OK); }
+
+
+// ---- FIFA 15: GXM imports usados além do subconjunto inicial do SFxT ----
+VT_HLE(sceGxmDrawInstanced) {
+    // GXM: indexWrap = índices por instância; instâncias = indexCount / indexWrap.
+    auto c = context_of(arg(ctx, 0));
+    if (!c) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    const uint32_t total_indices = arg(ctx, 4), index_wrap = arg(ctx, 5);
+    if (!index_wrap || !total_indices) return ret(ctx, GXM_ERROR_INVALID_VALUE);
+    const uint32_t instances = total_indices / index_wrap;
+    if (total_indices % index_wrap) {
+        static std::atomic<uint32_t> warns{0};
+        if (warns.fetch_add(1) < 8)
+            logf("vitart: GXM instanced: %u índices excedentes ignorados (wrap=%u)", total_indices % index_wrap, index_wrap);
+    }
+    if (instances > 1 && index_wrap > 0x100000u) return ret(ctx, GXM_ERROR_INVALID_VALUE);
+    g_draws++;
+    if (vk_on()) vk_draw(*c, arg(ctx, 1), arg(ctx, 2), arg(ctx, 3), index_wrap, instances);
+    if (c->in_scene && c->scene.draws.size() < 100000)
+        c->scene.draws.push_back(DrawCall{arg(ctx, 1), arg(ctx, 2), arg(ctx, 3), index_wrap, c->vprog, c->fprog});
+    static std::atomic<uint32_t> instanced_logged{0};
+    if (instanced_logged.fetch_add(1) < 12)
+        logf("vitart: GXM_INSTANCED vp=%08x indices=%u wrap=%u instances=%u", c->vprog, index_wrap, index_wrap, instances);
+    ret(ctx, SCE_OK);
+}
+
+VT_HLE(sceGxmSetVertexUniformBuffer) {
+    auto c = context_of(arg(ctx, 0));
+    const uint32_t i = arg(ctx, 1);
+    if (!c) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    if (i >= 14) return ret(ctx, GXM_ERROR_INVALID_VALUE);
+    c->vuniforms[i] = arg(ctx, 2); // slot explícito; o default é reservado separadamente
+    if (i == 1) {
+        static uint32_t logged = 0;
+        if (logged++ < 80) {
+            uint32_t base = 0, size = 0; std::string what;
+            const bool found = region_of(c->vuniforms[i], &base, &size, &what);
+            logf("vitart: SET_VUB slot=%u addr=%08x lr=%08x vprog=%08x region=%d:%08x+%x:%s",
+                 i, c->vuniforms[i], ctx->r[14], c->vprog, found ? 1 : 0, base, size, found ? what.c_str() : "?");
+            // Compare o buffer no instante em que o jogo o entrega ao GXM, antes de qualquer draw/pack.
+            // Diagnóstico bruto dos primeiros 180 vec4 do buffer no setter.
+            // O shader Joint do FIFA usa até 180 linhas; só lê quando toda a faixa está na região.
+            if (logged <= 80 && found && c->vuniforms[i] &&
+                c->vuniforms[i] >= base &&
+                (uint64_t)c->vuniforms[i] + 180ull * 16 <= (uint64_t)base + size) {
+                const uint32_t rows = 180;
+                    uint32_t finite = 0, nan = 0, first_nan = 0xFFFFFFFFu;
+                    for (uint32_t row = 0; row < rows; ++row) {
+                        bool bad = false;
+                        for (uint32_t col = 0; col < 4; ++col) {
+                            const uint32_t raw = rd32(c->vuniforms[i] + row * 16 + col * 4);
+                            bad |= (raw & 0x7f800000u) == 0x7f800000u && (raw & 0x007fffffu);
+                        }
+                        if (bad) { ++nan; if (first_nan == 0xFFFFFFFFu) first_nan = row; }
+                        else ++finite;
+                    }
+                    char sample[256];
+                    std::snprintf(sample, sizeof sample, "%08x,%08x,%08x,%08x|%08x,%08x,%08x,%08x",
+                        rd32(c->vuniforms[i]), rd32(c->vuniforms[i]+4), rd32(c->vuniforms[i]+8), rd32(c->vuniforms[i]+12),
+                        rd32(c->vuniforms[i]+16), rd32(c->vuniforms[i]+20), rd32(c->vuniforms[i]+24), rd32(c->vuniforms[i]+28));
+                    logf("vitart: SET_VUB_ROW_SCAN addr=%08x rows=%u finite=%u nan=%u first_nan=%u sample0_1=%s",
+                         c->vuniforms[i], rows, finite, nan, first_nan, sample);
+                }
+            }
+        }
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmSetFragmentUniformBuffer) {
+    auto c = context_of(arg(ctx, 0));
+    const uint32_t i = arg(ctx, 1);
+    if (!c) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    if (i >= 14) return ret(ctx, GXM_ERROR_INVALID_VALUE);
+    c->funiforms[i] = arg(ctx, 2); // slot explícito; o default é reservado separadamente
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmSetPrecomputedVertexState) {
+    auto c = context_of(arg(ctx, 0));
+    const uint32_t st = arg(ctx, 1);
+    if (!c || !st) return;
+    c->vprog = rd32(st);
+    const uint32_t mem = rd32(st + 4);
+    c->vuniform = rd32(st + 8);
+    if (static uint32_t logged = 0; logged++ < 80) {
+        uint32_t base = 0, size = 0; std::string what;
+        const bool found = mem && region_of(mem, &base, &size, &what);
+        const uint32_t joint_ptr = mem ? rd32(mem + 68) : 0;
+        uint32_t jbase = 0, jsize = 0; std::string jwhat;
+        const bool jfound = joint_ptr && region_of(joint_ptr, &jbase, &jsize, &jwhat);
+        logf("vitart: PRECOMP_VS state=%08x mem=%08x uniform=%08x lr=%08x prog=%08x mem_region=%d:%08x+%x:%s joint_ptr=%08x joint_region=%d:%08x+%x:%s",
+             st, mem, c->vuniform, ctx->r[14], c->vprog, found ? 1 : 0, base, size, found ? what.c_str() : "?",
+             joint_ptr, jfound ? 1 : 0, jbase, jsize, jfound ? jwhat.c_str() : "?");
+        if (found) {
+            for (uint32_t slot = 0; slot < 14; ++slot) {
+                const uint32_t p = rd32(mem + 64 + 4 * slot);
+                uint32_t pb = 0, ps = 0; std::string pw;
+                const bool pf = p && region_of(p, &pb, &ps, &pw);
+                logf("vitart: PRECOMP_SLOT slot=%u ptr=%08x region=%d:%08x+%x:%s",
+                     slot, p, pf ? 1 : 0, pb, ps, pf ? pw.c_str() : "?");
+            }
+            const uint32_t def = rd32(mem + 120);
+            uint32_t db = 0, ds = 0; std::string dw;
+            const bool df = def && region_of(def, &db, &ds, &dw);
+            logf("vitart: PRECOMP_DEFAULT ptr=%08x region=%d:%08x+%x:%s",
+                 def, df ? 1 : 0, db, ds, df ? dw.c_str() : "?");
+        }
+        if (jfound && joint_ptr >= jbase && (uint64_t)joint_ptr + 540ull * 16 <= (uint64_t)jbase + jsize) {
+            uint32_t finite = 0, nan = 0, first_nan = 0xffffffffu;
+            for (uint32_t row = 0; row < 540; ++row) {
+                bool bad = false;
+                for (uint32_t col = 0; col < 4; ++col) {
+                    const uint32_t raw = rd32(joint_ptr + row * 16 + col * 4);
+                    bad |= (raw & 0x7f800000u) == 0x7f800000u && (raw & 0x007fffffu);
+                }
+                if (bad) { ++nan; if (first_nan == 0xffffffffu) first_nan = row; }
+                else ++finite;
+            }
+            logf("vitart: PRECOMP_JOINT_SCAN ptr=%08x finite=%u nan=%u first_nan=%u",
+                 joint_ptr, finite, nan, first_nan);
+        }
+    }
+    if (mem) for (uint32_t i = 0; i < 14; i++) c->vuniforms[i] = rd32(mem + 64 + 4 * i);
+}
+VT_HLE(sceGxmSetPrecomputedFragmentState) {
+    auto c = context_of(arg(ctx, 0));
+    const uint32_t st = arg(ctx, 1);
+    if (!c || !st) return;
+    c->fprog = rd32(st);
+    const uint32_t mem = rd32(st + 4);
+    c->funiform = rd32(st + 8);
+    if (mem) {
+        for (uint32_t i = 0; i < 16; i++) c->textures[i] = rd32(mem + 4 * i);
+        for (uint32_t i = 0; i < 14; i++) c->funiforms[i] = rd32(mem + 64 + 4 * i);
+    }
+}
+
+static uint32_t precomputed_state_size() { return 0x80; } // 16 textures + 14 uniform pointers + default pointer
+VT_HLE(sceGxmGetPrecomputedVertexStateSize) { ret(ctx, precomputed_state_size()); }
+VT_HLE(sceGxmGetPrecomputedFragmentStateSize) { ret(ctx, precomputed_state_size()); }
+VT_HLE(sceGxmPrecomputedVertexStateInit) {
+    const uint32_t st = arg(ctx, 0), prog = arg(ctx, 1), mem = arg(ctx, 2);
+    if (!st || !prog || !mem) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    std::memset(ptr<uint8_t>(st), 0, 0x1C);
+    std::memset(ptr<uint8_t>(mem), 0, precomputed_state_size());
+    wr32(st, prog); wr32(st + 4, mem);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmPrecomputedFragmentStateInit) {
+    const uint32_t st = arg(ctx, 0), prog = arg(ctx, 1), mem = arg(ctx, 2);
+    if (!st || !prog || !mem) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    std::memset(ptr<uint8_t>(st), 0, 0x24);
+    std::memset(ptr<uint8_t>(mem), 0, precomputed_state_size());
+    wr32(st, prog); wr32(st + 4, mem);
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmPrecomputedVertexStateSetDefaultUniformBuffer) {
+    const uint32_t st = arg(ctx, 0), buf = arg(ctx, 1);
+    if (!st) return;
+    wr32(st + 8, buf);
+    const uint32_t mem = rd32(st + 4); if (mem) wr32(mem + 120, buf);
+}
+VT_HLE(sceGxmPrecomputedFragmentStateSetDefaultUniformBuffer) {
+    const uint32_t st = arg(ctx, 0), buf = arg(ctx, 1);
+    if (!st) return;
+    wr32(st + 8, buf);
+    const uint32_t mem = rd32(st + 4); if (mem) wr32(mem + 120, buf);
+}
+VT_HLE(sceGxmPrecomputedVertexStateSetAllUniformBuffers) {
+    const uint32_t st = arg(ctx, 0), src = arg(ctx, 1), mem = st ? rd32(st + 4) : 0;
+    if (!mem || !src) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    static uint32_t logged = 0;
+    if (logged++ < 24) {
+        logf("vitart: PRECOMP_SET_ALL st=%08x mem=%08x src=%08x lr=%08x", st, mem, src, ctx->r[14]);
+        for (uint32_t i = 0; i < 14; ++i) {
+            const uint32_t p = rd32(src + 4 * i);
+            uint32_t b = 0, z = 0; std::string w;
+            const bool f = p && region_of(p, &b, &z, &w);
+            uint32_t alias = 0, ab = 0, az = 0; std::string aw;
+            // Diagnóstico: o FIFA usa as bases GPU virtuais eae/eaf para os dois heaps mapeados.
+            if (p >= 0xeae00000u && p < 0xeaf00000u) alias = 0x9c740000u + (p - 0xeae00000u);
+            else if (p >= 0xeaf00000u && p < 0xeb500000u) alias = 0xa0000000u + (p - 0xeaf00000u);
+            const bool af = alias && region_of(alias, &ab, &az, &aw);
+            if (alias && af) {
+                logf("vitart: PRECOMP_GPU_ALIAS slot=%u gpu=%08x cpu=%08x region=%08x+%x:%s sample=%08x,%08x,%08x,%08x",
+                     i, p, alias, ab, az, aw.c_str(), rd32(alias), rd32(alias+4), rd32(alias+8), rd32(alias+12));
+            }
+            logf("vitart: PRECOMP_SET_ALL_SLOT slot=%u ptr=%08x region=%d:%08x+%x:%s alias=%08x valid=%d", i, p, f ? 1 : 0, b, z, f ? w.c_str() : "?", alias, af ? 1 : 0);
+        }
+    }
+    for (uint32_t i = 0; i < 14; i++) wr32(mem + 64 + 4 * i, rd32(src + 4 * i));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmPrecomputedFragmentStateSetAllUniformBuffers) {
+    const uint32_t st = arg(ctx, 0), src = arg(ctx, 1), mem = st ? rd32(st + 4) : 0;
+    if (!mem || !src) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    for (uint32_t i = 0; i < 14; i++) wr32(mem + 64 + 4 * i, rd32(src + 4 * i));
+    ret(ctx, SCE_OK);
+}
+VT_HLE(sceGxmPrecomputedFragmentStateSetTexture) {
+    const uint32_t st = arg(ctx, 0), i = arg(ctx, 1), tex = arg(ctx, 2), mem = st ? rd32(st + 4) : 0;
+    if (!mem) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    if (i >= 16) return ret(ctx, GXM_ERROR_INVALID_VALUE);
+    wr32(mem + 4 * i, tex);
+    ret(ctx, SCE_OK);
+}
+
+VT_HLE(sceGxmProgramCheck) {
+    const uint32_t p = arg(ctx, 0);
+    if (!p) return ret(ctx, GXM_ERROR_INVALID_POINTER);
+    ret(ctx, rd32(p) == 0x00505847u && rd32(p + 8) >= 0x68 ? SCE_OK : GXM_ERROR_INVALID_VALUE);
+}
+VT_HLE(sceGxmProgramGetDefaultUniformBufferSize) {
+    const uint32_t p = arg(ctx, 0);
+    ret(ctx, p ? rd32(p + 0x64) * 4 : 0);
+}
+VT_HLE(sceGxmShaderPatcherGetBufferMemAllocated) { ret(ctx, 0); }
+VT_HLE(sceGxmShaderPatcherGetVertexUsseMemAllocated) { ret(ctx, 0); }
+VT_HLE(sceGxmShaderPatcherGetFragmentUsseMemAllocated) { ret(ctx, 0); }
+VT_HLE(sceGxmColorSurfaceGetType) { ret(ctx, arg(ctx, 0) ? rd32(arg(ctx, 0) + 4) : 0); }
+VT_HLE(sceGxmColorSurfaceGetStrideInPixels) { ret(ctx, arg(ctx, 0) ? rd32(arg(ctx, 0) + 16) : 0); }
+VT_HLE(sceGxmColorSurfaceSetClip) {
+    const uint32_t s = arg(ctx, 0);
+    if (!s) return;
+    wr32(s + 24, arg(ctx, 1)); wr32(s + 28, arg(ctx, 2));
+    wr32(s + 32, arg(ctx, 3)); wr32(s + 36, arg(ctx, 4));
+}
+VT_HLE(sceGxmSetViewportEnable) {
+    if (auto c = context_of(arg(ctx, 0))) c->viewport_enable = arg(ctx, 1) == 0; // GXM: 0 = enabled
+}
+VT_HLE(sceGxmSetBackPolygonMode) {
+    if (auto c = context_of(arg(ctx, 0))) c->back_polygon_mode = arg(ctx, 1);
+}
+
+} // namespace vt
